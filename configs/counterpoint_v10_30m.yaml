@@ -1,0 +1,93 @@
+name: counterpoint_v10_30m_champion
+
+counterpoint:
+  vocab_size: 50304
+  d_model: 384
+  max_seq_len: 512
+  max_ticks: 10
+  num_cores: 2
+  max_train_ticks_min: 0
+  tie_embeddings: true
+  embed_rank: 0
+  tick_lora_rank: 24
+  program_conditioned_lora: true
+  h0_recall_init: 0.05
+  use_taps: false
+  safebridge_kl_coef: 0.0
+  init_std: 0.02
+  operators:
+    local_heads: 6
+    local_key_head_dim: 64
+    local_value_head_dim: 64
+    local_conv_kernel: 4
+    local_alpha_bias: 3.0
+    local_beta_bias: -1.5
+    local_chunk_size: 64
+    use_triton_wy: true
+    signed_beta: true
+    enhanced_local: false
+    use_mla: false
+    num_heads: 12
+    num_kv_heads: 1
+    head_dim: 64
+    rope_theta: 10000.0
+    global_output_gate: true
+    num_sink_tokens: 2
+    kv_write_ticks: [1, 5]
+    refine_hidden_dim: 2464
+    rms_eps: 1.0e-6
+    dropout: 0.0
+  scheduler:
+    hidden_dim: 256
+    tick_embed_dim: 32
+    temperature: 1.0
+    gumbel_noise_std: 0.35
+    min_ticks: 2
+    min_global_tick: 1
+    halt_bias: -2.0
+    compute_cost_coef: 0.001
+    local_cost: 0.5
+    global_cost: 0.8
+    refine_cost: 0.5
+    price_conditioned: true
+    price_sample_max: 0.025
+    use_residual_norm: true
+    balance_bias_rate: 0.01
+    balance_bias_decay: 0.995
+    min_op_share: 0.15
+    entropy_floor: 0.0
+    entropy_coef: 0.0
+
+control:
+  vocab_size: 50304
+  d_model: 384
+  n_layers: 6
+  num_heads: 6
+  num_kv_heads: 3
+  head_dim: 64
+  ffn_hidden_dim: 1024
+  max_seq_len: 512
+  rope_theta: 10000.0
+  rms_eps: 1.0e-6
+  dropout: 0.0
+  tie_embeddings: true
+  embed_rank: 0
+  qk_norm: true
+  init_std: 0.02
+
+train:
+  seed: 7
+  batch_size: 4
+  grad_accum: 2
+  seq_len: 512
+  steps: 6000
+  eval_batches: 64
+  lr: 6.0e-4
+  min_lr_ratio: 0.1
+  weight_decay: 0.1
+  grad_clip: 1.0
+  warmup_steps: 200
+  log_every: 250
+  dtype: float16
+  data_path: /home/dell/data/counterpoint/dclm_part0_33m.bin
+  out_dir: runs/v10_30m_25m_tok

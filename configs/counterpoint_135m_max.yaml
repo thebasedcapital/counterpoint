@@ -1,0 +1,142 @@
+name: counterpoint_135m_max
+
+# Flagship 135M pure Counterpoint v14 Neural VM (matches SmolLM2-135M total params: ~134.1M,
+# with 115.1M pure non-embedding VM params thanks to embed_rank=256 over MiniCPM4.1's 73,448 BPE).
+# 4 VM cores x 16 continuous ODE ticks, signed-beta GDN LOCAL, 4-bank persistent MQA GLOBAL
+# (1,024 B/tok = 36x smaller KV than GPT-2 124M, 6x smaller than SmolLM2-135M),
+# MoLo-Ops decoupled continuous operator clocks (s_L, s_G, s_R), random Dirichlet grids,
+# elastic compute_price dial, zero-extra-param self-speculative decode, and exact vocab parity
+# with openbmb/MiniCPM4.1-8B (8B 2026 reasoning teacher) for decay-phase + SFT KL distillation.
+
+tokenizer_name: openbmb/MiniCPM4.1-8B
+
+counterpoint:
+  vocab_size: 73448
+  d_model: 768
+  max_seq_len: 2048
+  max_ticks: 16
+  num_cores: 4
+  max_train_ticks_min: 0
+  tie_embeddings: true
+  embed_rank: 256
+  tick_lora_rank: 0
+  program_conditioned_lora: false
+  h0_recall_init: 0.05
+  use_taps: false
+  safebridge_kl_coef: 0.0
+  # v14 MoLo-Ops continuous ODE depth (zero discrete clamped tick tables)
+  continuous_depth: true
+  ode_step_scaling: true
+  molo_h0_reinject: false
+  decoupled_op_clocks: true
+  random_depth_grid: true
+  depth_grid_alpha: 4.0
+  depth_grid_k_min: 10
+  depth_grid_k_max: 18
+  lift_ce_coef: 0.0
+  init_std: 0.02
+  operators:
+    local_heads: 12
+    local_key_head_dim: 64
+    local_value_head_dim: 64
+    local_conv_kernel: 4
+    local_alpha_bias: 3.0
+    local_beta_bias: -1.5
+    local_chunk_size: 64
+    use_triton_wy: true
+    signed_beta: false
+    enhanced_local: false
+    use_mla: false
+    num_heads: 12
+    num_kv_heads: 1
+    head_dim: 64
+    rope_theta: 100000.0
+    global_output_gate: true
+    num_sink_tokens: 2
+    # 4 persistent KV banks (1 per core) = 4 * 2 * 1 * 64 * 2B = 1,024 B/tok in bf16
+    kv_write_ticks: [1, 5, 9, 13]
+    refine_hidden_dim: 10240
+    rms_eps: 1.0e-6
+    dropout: 0.0
+  scheduler:
+    hidden_dim: 384
+    tick_embed_dim: 32
+    temperature: 1.0
+    gumbel_noise_std: 0.30
+    min_ticks: 3
+    min_global_tick: 1
+    halt_bias: -2.2
+    compute_cost_coef: 0.0005
+    local_cost: 0.5
+    global_cost: 0.8
+    refine_cost: 0.5
+    price_conditioned: true
+    price_sample_max: 0.025
+    use_residual_norm: true
+    state_only_halt: true
+    balance_bias_rate: 0.03
+    balance_bias_decay: 1.0
+    min_op_share: 0.22
+    entropy_floor: 0.85
+    entropy_coef: 0.05
+    continuous_depth: true
+    decoupled_op_clocks: true
+
+train:
+  seed: 7
+  seq_len: 2048
+  # Target 524,288 tok/step on H100 (micro_batch=16 x grad_accum=16 x seq_len=2048)
+  micro_batch_size: 16
+  grad_accum: 16
+  # 6B tokens = 11,444 steps (~6-7h on 1x H100); 10B tokens = 19,073 steps (~10-11h)
+  total_tokens: 6000000000
+  muon_lr: 0.0015
+  muon_momentum: 0.95
+  adamw_lr: 0.0010
+  weight_decay: 0.05
+  grad_clip: 1.0
+  warmup_frac: 0.02
+  decay_frac: 0.20
+  min_lr_ratio: 0.02
+  dtype: bfloat16
+  compile: true
+  eval_every: 500
+  save_every: 1000
+  log_every: 25
+  data_mix:
+    - name: openbmb/Ultra-FineWeb
+      config: default
+      split: en
+      parquet_dir: data/ultrafineweb_en
+      weight: 0.30
+      text_key: content
+    - name: openbmb/Ultra-FineWeb-L3
+      config: Ultra-FineWeb-L3-en-Multi-Style-Synthetic
+      split: train
+      parquet_dir: data/ultrafineweb_en_l3/multi_style
+      weight: 0.20
+      text_key: content
+    - name: openbmb/Ultra-FineWeb-L3
+      config: Ultra-FineWeb-L3-en-QA-Synthetic
+      split: train
+      parquet_dir: data/ultrafineweb_en_l3/qa
+      weight: 0.15
+      text_key: content
+    - name: openbmb/UltraData-Math
+      config: UltraData-Math-L3-Textbook-Exercise-Synthetic
+      split: train
+      parquet_dir: data/UltraData-Math-L3/Textbook-Exercise-Synthetic
+      weight: 0.15
+      text_key: content
+    - name: openbmb/UltraData-Code
+      config: UltraData-Code-L3
+      split: py
+      parquet_dir: data/UltraData-Code-L3/py
+      weight: 0.10
+      text_key: content
+    - name: HuggingFaceFW/fineweb-edu
+      config: sample-10BT
+      split: train
+      parquet_dir: sample/10BT
+      weight: 0.10
+      text_key: text
