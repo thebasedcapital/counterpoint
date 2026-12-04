@@ -1,0 +1,145 @@
+\section{Architecture: From Weight-Tying Limits to a Neural Virtual Machine}
+\label{sec:arch}
+
+Converting a fixed-$L$-layer Transformer into a dynamic neural virtual machine (Figure~\ref{fig:arch}) confronts four structural failure modes: (1) discrete tick tables clamp and drift when evaluated deeper than trained; (2) sequence-wide routers leak future tokens and clock-coupled halts fail out-of-distribution; (3) token skipping fractures recurrent states and creates missing-KV holes; and (4) mean-pooled sparse KV trees dilute isolated needles at million-token scale. Below we derive each component of \textsc{Counterpoint} directly from these constraints.
+
+Throughout, $t \in \{1, \dots, T\}$ indexes causal sequence positions, $k \in \{0, \dots, K-1\}$ indexes internal ODE ticks for test-time budget $K$, $h_t^{(k)} \in \mathbb{R}^d$ denotes the hidden state of token $t$ after tick $k$ (initialized at token embedding $h_0 \equiv h_t^{(0)}$; subscript $t$ is omitted when unambiguous), $s \in (0, 1]$ denotes continuous depth, and $p \ge 0$ denotes the compute-price dial.
+
+\subsection{Continuous-ODE Depth, Fourier Clocks, and $h_0$ Recall}
+\label{sec:ode_vm}
+
+\paragraph{Stability Limits of Naive Weight-Tying.}
+Consider tying a single core across $K_{\text{train}}$ discrete ticks with a discrete tick-embedding lookup, a per-tick normalization table, and bare additive updates $h^{(k+1)} = h^{(k)} + \Delta^{(k)}$. When evaluated at $K > K_{\text{train}}$ (for example, $K=32$ after training at $K_{\text{train}}=16$), every tick index $k \ge K_{\text{train}}$ clamps to $K_{\text{train}}-1$, step magnitudes fail to contract with finer discretization, and repeated additive updates drift away from the token's input identity $h_0$.
+
+\paragraph{Tied Factorized Vocabulary and Multi-Core ODE Topology.}
+To decouple vocabulary capacity from VM compute, \textsc{Counterpoint} maps each token $x_t \in \{1, \dots, V\}$ through a tied rank-$r$ factorized embedding ($r = 256$, $d = 768$, $V = 73{,}448$ in \textsc{Counterpoint-135M}):
+\begin{equation}
+  h_0 = E_{\text{tok}}[x_t]\, E_{\text{ch}} \in \mathbb{R}^{d}, \qquad z_t = \big(\mathrm{RMSNorm}(h_t^{(K)}) E_{\text{ch}}^\top\big) E_{\text{tok}}^\top \in \mathbb{R}^{V},
+\end{equation}
+where $E_{\text{tok}} \in \mathbb{R}^{V \times r}$ and $E_{\text{ch}} \in \mathbb{R}^{r \times d}$, concentrating $115.1\text{M}$ of the $134.1\text{M}$ parameters inside $C$ shared VM cores ($C=4$ in \textsc{Counterpoint-135M}; $C=2$ in $29\text{M}$ controls). For any budget $K \ge 1$, a depth grid $\{s_k\}_{k=0}^{K-1}$ with spacings $\Delta s_k > 0$ satisfies $s_k = \sum_{j=0}^{k} \Delta s_j$ and $s_{K-1} = 1$ (uniform $\Delta s_k = 1/K$ at evaluation; randomized Dirichlet grids during training). Tick $k$ has midpoint $s_k^{\text{mid}} = s_k - \frac{1}{2}\Delta s_k$, binds to core $c(k) = \min(\max(\lfloor s_k^{\text{mid}} \cdot C \rfloor, 0), C - 1)$, and scales residual velocity by the grid-invariant ODE factor
+\begin{equation}
+  \eta_{\text{ode}}(k) = \Delta s_k \cdot K_{\text{train}}.
+\end{equation}
+
+\paragraph{Fourier Depth and Decoupled Clocks.}
+To eliminate discrete clamping for any $K$, we encode continuous depth via $F=12$ log-spaced Fourier frequencies $\omega_m = \pi \cdot 2^{4m/11}$ for $m \in \{0, \dots, 11\}$:
+\begin{equation}
+  \phi(s) = \big[\sin(s\omega_0), \dots, \sin(s\omega_{11}),\, \cos(s\omega_0), \dots, \cos(s\omega_{11})\big] \in \mathbb{R}^{24}.
+\end{equation}
+Because different tokens invoke $\mathsf{L}$, $\mathsf{G}$, and $\mathsf{R}$ at different rates, each token also tracks three continuous \emph{decoupled operator clocks} $s_{t,\mathsf{L}}, s_{t,\mathsf{G}}, s_{t,\mathsf{R}} \in [0, 1]$, initialized to $0$ and incremented by $\Delta s_k$ only on ticks where that token selects that operator. For each $a \in \{\mathsf{L}, \mathsf{G}, \mathsf{R}\}$, a continuous-depth adaptive RMSNorm modulates pre-operator norm weights smoothly from $(\phi(s_k), \phi(s_{t,a})) \in \mathbb{R}^{48}$:
+\begin{equation}
+  \gamma_a(s_k, s_{t,a}) = \gamma_{a,0} + W_{a,2}\,\mathrm{SiLU}\!\big(W_{a,1}[\phi(s_k);\, \phi(s_{t,a})] + b_{a,1}\big) + b_{a,2} \in \mathbb{R}^{d},
+\end{equation}
+with $W_{a,2}, b_{a,2}$ zero-initialized ($64$ hidden units) so every norm starts as a standard RMSNorm. Likewise, a continuous-depth LayerScale MLP maps $\phi(s_k) \in \mathbb{R}^{24}$ through a zero-initialized $64$-wide SiLU network to yield per-operator scale vectors $\lambda_a(s_k) \in \mathbb{R}^d$ initialized at $(2 K_{\text{train}})^{-1/2}$.
+
+\paragraph{$h_0$ Input Recall.}
+Guided by stability bounds for looped dynamics~\citep{labovich2026stability}, for $k > 0$ we anchor trajectories back to $a_0 = \mathrm{RMSNorm}(h_0)$ prior to pre-normalization using a learnable per-tick recall gate $r_k \in \mathbb{R}$ (initialized at $0.05$): $h_{\text{in}} = h_t^{(k)} + r_k a_0$, alongside an optional MoLo-style normalized reinjection variant $\mathrm{RMSNorm}(h_t^{(k)}) + g_{\text{reinject}} a_0$~\citep{curvo2026molo}.
+
+\subsection{Causal Instruction Scheduler and Clock-Blind Halting}
+\label{sec:scheduler}
+
+\paragraph{Causal and Clock-Blind Control.}
+Expert-choice routers such as Mixture-of-Depths~\citep{raposo2024mod} select top-$k$ tokens across a sequence window, leaking future statistics during training and breaking single-token autoregressive decoding. Conversely, feeding normalized tick index or remaining budget into the halting logit causes a controller trained at $K_{\text{train}}=16$ to over-halt prematurely when extrapolated to $K=32$.
+
+\paragraph{Strictly Causal Controller and Price Conditioning.}
+Our scheduler reads strictly per-token $O(1)$ state with zero cross-sequence scans or top-$k$ reductions:
+\begin{equation}
+  \xi_{t,k} = \big[\, \mathrm{RMSNorm}(h_t^{(k)}),\; \mathrm{RMSNorm}(h_t^{(k)} - h_0),\; e_{\text{depth}}(s_k),\; s_{t,\text{ops}},\; o_{t,k-1},\; b_k,\; \psi(p),\; \rho_{t,k} \,\big] \in \mathbb{R}^{2d + 43},
+\end{equation}
+where $e_{\text{depth}}(s_k) = \mathrm{MLP}_{\text{depth}}(\phi(s_k)) \in \mathbb{R}^{32}$, $s_{t,\text{ops}} = [s_{t,\mathsf{L}}, s_{t,\mathsf{G}}, s_{t,\mathsf{R}}] \in \mathbb{R}^3$, $o_{t,k-1} \in \{0,1\}^4$ is the previous instruction one-hot, $b_k = \max(0, 1 - s_k)$ is remaining normalized budget, $\psi(p) = [\log(1 + 100p),\, 100p] \in \mathbb{R}^2$ encodes the elastic compute-price dial $p \ge 0$, and
+\begin{equation}
+  \rho_{t,k} = \log\!\left(\frac{\mathrm{RMS}(\Delta_{t,k-1}) + 10^{-4}}{\mathrm{RMS}(h_t^{(k)}) + 10^{-4}}\right) \in \mathbb{R}
+\end{equation}
+is a grid-invariant fixed-point residual ratio computed from the unscaled velocity $\Delta_{t,k-1}$ before $\eta_{\text{ode}}(k-1)$. For $d=768$, $\xi_{t,k} \in \mathbb{R}^{1579}$ passes through a 3-layer SiLU MLP with widths $(1579, 384, 384, 4)$ to produce operator logits $\ell_{t,k} \in \mathbb{R}^4$.
+
+\paragraph{Clock-Blind Commit Head.}
+To preserve out-of-distribution depth generalization, an isolated 2-layer SiLU \emph{state-only halt head} with widths $(1539, 192, 1)$ and bias initialized at $-2.2$ overwrites $\ell_{t,k}[\mathsf{C}]$ using \emph{only} state, displacement, price, and convergence:
+\begin{equation}
+  \ell_{t,k}[\mathsf{C}] = \mathrm{MLP}_{\text{halt}}\!\big([\mathrm{RMSNorm}(h_t^{(k)}),\; \mathrm{RMSNorm}(h_t^{(k)} - h_0),\; \psi(p),\; \rho_{t,k}]\big).
+\end{equation}
+Safety masks suppress $\mathsf{C}$ for the first $k_{\min} = 3$ ticks and suppress $\mathsf{G}$ before tick $1$ or before any persistent KV bank is populated.
+
+\paragraph{Hard Selection and Straight-Through Credit.}
+Let $P_{t,k} = \mathrm{softmax}(\ell_{t,k}/\tau) \in \Delta^3$. During training, discrete selection adds Gumbel noise ($\sigma_g = 0.30$ annealed to $0.10$) and an auxiliary-loss-free balancing bias $b^{\text{bal}} \in \mathbb{R}^4$ ($b^{\text{bal}}_{\mathsf{C}} = 0$) before taking $\mathrm{op}_{t,k} = \arg\max_a (\ell_{t,k,a} + \sigma_g g_a + b^{\text{bal}}_a)$~\citep{jang2017gumbel}. Let $y_{t,k} = \mathrm{onehot}(\mathrm{op}_{t,k})_{0:3}$, and define the scaled proposals $\Delta_{t,k,a} = \lambda_a(s_k) \odot \mathrm{Op}_a^{(c(k))}(h_{\text{in}})$ for $a \in \{\mathsf{L}, \mathsf{G}, \mathsf{R}\}$. For alive tokens, the state update executes hard forward routing while passing counterfactual straight-through gradients to all branches:
+\begin{align}
+  \Delta_{t,k} &= \sum_{a \in \{\mathsf{L},\mathsf{G},\mathsf{R}\}} y_{t,k,a}\, \Delta_{t,k,a}
+  \;+\; \sum_{a \in \{\mathsf{L},\mathsf{G},\mathsf{R}\}} \big(P_{t,k,a} - \mathrm{sg}(P_{t,k,a})\big)\,\mathrm{sg}(\Delta_{t,k,a}), \\
+  h_t^{(k+1)} &= h_t^{(k)} + \eta_{\text{ode}}(k)\,\Delta_{t,k},
+\end{align}
+where $\mathrm{sg}(\cdot)$ stops gradients. Because $\sum_{a<3} P_{t,k,a} = 1 - P_{t,k,\mathsf{C}}$, unchosen operators and $\mathsf{C}$ alike receive direct first-order directional-derivative signal from the final token loss. At inference, only the chosen operator runs for token $t$, and $\mathrm{op}_{t,k} = \mathsf{C}$ marks token $t$ halted ($\text{alive}_{t} \leftarrow \text{false}$).
+
+\paragraph{Elastic Compute Objective and Auxiliary-Loss-Free Balancing.}
+With survival $S_{t,k} = \prod_{j<k} (1 - P_{t,j,\mathsf{C}})$ and cost weights $(w_{\mathsf{L}}, w_{\mathsf{G}}, w_{\mathsf{R}}, w_{\mathsf{C}}) = (0.5, 0.8, 0.5, 0.0)$, the price-conditioned compute loss is
+\begin{equation}
+  \mathcal{L}_{\text{comp}}(p) = p \cdot \mathbb{E}_{t}\!\left[\sum_{k=0}^{K-1} S_{t,k} \left(\sum_{a \in \{\mathsf{L},\mathsf{G},\mathsf{R}\}} P_{t,k,a} w_a\right) \eta_{\text{ode}}(k)\right],
+\end{equation}
+paired with a mild entropy floor ($\ge 0.85$), a soft minimum operator-share floor ($0.22$), and post-step DeepSeek-V3-style zero-mean nudging of $b^{\text{bal}}_{0:3}$~\citep{wang2024auxlossfree,deepseek2024v3} (rate $0.03$) whenever empirical batch shares fall outside $[0.22, 0.56]$.
+
+\subsection{Hardware Operators: Unbroken Recurrence and 4-Bank Persistent KV}
+\label{sec:operators}
+
+\paragraph{Unbroken Recurrence and Persistent KV Banks.}
+Early dynamic-halting designs face two dataflow hazards: if tokens routed to $\mathsf{R}$ skip recurrent state updates, local sequence memory develops holes; and if halted tokens skip KV writes in unshared layers, downstream tokens attend to missing positions~\citep{bae2025mor}. \textsc{Counterpoint} resolves both structurally by keeping $\mathsf{L}$ state updates unbroken across sequence positions and decoupling KV writes from per-token routing via $4$ persistent KV banks.
+
+\paragraph{Local ($\mathsf{L}$): Gated DeltaNet with Optional Signed Householder Transitions.}
+The $\mathsf{L}$ core applies a causal depthwise 1D convolution ($\text{kernel}=4$) and SiLU nonlinearity, followed by a single fused linear projection ($d \to 2 H_L D_k + H_L D_v + 2 H_L$, with $H_L=12, D_k=D_v=64$). Queries and keys receive per-head RMSNorm and $\ell_2$ unit scaling ($\|q_t\|_2 = \|k_t\|_2 = 1$). Scalar per-head decay and write gates are $\alpha_t = \exp(-\mathrm{softplus}(-a_t)) \in (0, 1]$ (bias initialized at $3.0$) and $\beta_t = \sigma(b_t) \in (0, 1)$ (bias initialized at $-1.5$), or signed-Householder $\beta_t = 1.85\,\sigma(b_t) \in (0, 1.85)$ in our state-tracking ablation controls to permit negative eigenvalues $1 - \beta_t < 0$ for non-abelian $S_3$ transitions~\citep{grazzi2025negative,petty2026statebench}. Each head maintains an $O(1)$ matrix $S_t \in \mathbb{R}^{D_k \times D_v}$ updated across all sequence positions:
+\begin{equation}
+  S_t = \big(I - \beta_t k_t k_t^\top\big)\big(\alpha_t S_{t-1}\big) + \beta_t k_t v_t^\top, \qquad o_t = D_k^{-1/2} S_t^\top q_t,
+\end{equation}
+followed by per-head output RMSNorm, per-tick head scaling, a SiLU output gate, and output projection. Training uses an exact Triton~\citep{tillet2019triton} chunkwise WY solver (chunk size $64$) with recursive $16 \times 16$ unit-triangular inversion; decode uses a fused $O(1)$ Triton kernel.
+
+\paragraph{Global ($\mathsf{G}$): 4-Bank Persistent MQA with Hymba Sinks.}
+$\mathsf{G}$ uses multi-query attention~\citep{shazeer2019mqa} ($H_q = 12$, $H_{\text{kv}} = 1$, $D = 64$, $\text{RoPE } \theta = 100{,}000$~\citep{su2024roformer}) with QK-RMSNorm~\citep{zhang2019rmsnorm}, fp32 RoPE, $2$ learnable Hymba sink KV tokens~\citep{dong2025hymba} at positions $< 0$, per-tick head scaling, and a sigmoid output gate ($d \to 2 q_{\text{dim}} + 2 kv_{\text{dim}}$). KV pairs are written strictly at ticks $\{1, 5, 9, 13\}$ (mapped to depth thresholds $(t_{\text{w}} + 0.5)/K_{\text{train}}$ on continuous grids, one bank per core), so KV memory stays invariant to $K$:
+\begin{equation}
+  \mathrm{KV}_{\text{bytes/tok}} = 4 \text{ banks} \times 2\,(K, V) \times 1\text{ head} \times 64\text{ dim} \times 2\text{ bytes} = 1{,}024\;\text{B/tok}.
+\end{equation}
+
+\paragraph{Refine ($\mathsf{R}$) and Commit ($\mathsf{C}$).}
+$\mathsf{R}$ is a token-local SwiGLU FFN with hidden width $10{,}240$ (fused gate-up width $20{,}480$), zero cache, and sparse token-packed evaluation dispatch. $\mathsf{C}$ performs zero compute and freezes $h_t^{(k)}$.
+
+\subsection{Mitigating Centroid Dilution via Pre-RoPE Bounding Boxes}
+\label{sec:aabb}
+
+To scale $\mathsf{G}$ to $2{,}097{,}152$ tokens on an $8\,\text{GB}$ GPU, we initially tested a standard 3-level hierarchical centroid tree (block size $64$, fanout $64$). Across $64 \times 64 = 4{,}096$ keys at Level~2, however, mean-pooling averages out an isolated needle key, diluting its signal-to-noise ratio and collapsing needle recall to $0\text{--}33\%$ at $1\text{M}\text{--}2\text{M}$ context.
+
+Instead, we store elementwise pre-RoPE Axis-Aligned Bounding Boxes $(k_{\min}, k_{\max})$ at three levels: L1 ($64$ tokens), L2 ($4{,}096$ tokens), and L3 ($262{,}144$ tokens; spanning $16.7\text{M}$ tokens at $64$ L3 blocks), adding only $16.25\,\text{B/tok}$ ($+1.59\%$, totaling $1{,}040.25\,\text{B/tok}$ across 4 banks). Decomposing any pre-RoPE query $q \in \mathbb{R}^{H_q \times D}$ into $q_+ = \max(q, 0)$ and $q_- = \min(q, 0)$ yields an \emph{exact} upper bound on the strongest key inside any subtree box $[k_{\min}, k_{\max}]$:
+\begin{equation}
+  \max_{i \in \text{box}} q^\top k_i \;\le\; \mathrm{UB}(q, [k_{\min}, k_{\max}])
+  = \sum_{d'=1}^{D} \max(q_{d'} k_{\min, d'},\, q_{d'} k_{\max, d'})
+  = q_+ k_{\max}^\top + q_- k_{\min}^\top.
+\end{equation}
+Computed via two compact matmuls without $[B, H, M, D]$ broadcasting, scores are softmaxed and summed over query heads. Above $2{,}048$ tokens, a coarse-to-fine beam search (beam width $16$, top-$16$ blocks) traverses L3, L2, and L1 and attends over $2$ Hymba sinks, $1{,}024$ retrieved tokens, and a $512$-token local window ($1{,}538$ tokens total, $O(1)$ FLOPs). Replacing centroids with bounding boxes eliminates hierarchical needle dilution while preserving $O(1)$ sub-millisecond decode at multi-million-token scale.
+
+\subsection{Non-Destructive Zero-Init Dynamic Loop Adapter}
+\label{sec:adapter}
+
+To transfer per-token halting onto frozen Transformers without mutating base weights, our dynamic loop adapter fuses a zero-init loop scaffold~\citep{titus2026loop} with \textsc{Counterpoint}'s scheduler around any frozen decoder split into a prelude, shared core, and coda. Given detached pass-0 anchor $a$ and base state $s_0$, a single-pass configuration ($T=1$) returns $s_0$ \emph{bit-for-bit identically}. For pass $p \ge 1$, a zero-init workspace entry constructs RMS-matched state $\hat{s} = \mathrm{RMSNorm}(h) \cdot \frac{\mathrm{RMS}(a)}{\mathrm{RMS}(\mathrm{RMSNorm}(h))}$, a rank-$64$ bilinear mix $\Delta_{\text{mix}} = ([\mathrm{RMSNorm}(h); \mathrm{RMSNorm}(a)] A^\top) B^\top$, and zero-initialized per-channel and per-pass gates $g_s, g_m$:
+\begin{equation}
+  x_{\text{in}} = a + \tanh(g_s) \odot (\hat{s} - a) + g_m \odot \Delta_{\text{mix}},
+\end{equation}
+followed by the frozen core and a zero-init SiLU LoRA output delta. An fp32 commit scheduler conditioned on state, displacement, step residual ratio, $\cos(h, h_{\text{prev}})$, pass embedding, remaining budget, and $\psi(p)$ outputs $(p_{\text{commit}}, \text{halt})$ trained via counterfactual credit, with optional RMS-matched \textsc{LoopCD} applied strictly to tokens executing $\ge 2$ passes.
+
+\begin{algorithm}[t]
+\caption{\textsc{Counterpoint} Continuous-ODE Neural VM Forward Pass (Single Sequence)}
+\label{alg:vm_forward}
+\KwIn{Tokens $x_{1:T}$, test-time budget $K$, depth grid $\{s_k, \Delta s_k\}_{k=0}^{K-1}$, compute price $p$}
+$h_0 \leftarrow E_{\text{tok}}[x_{1:T}] E_{\text{ch}}$; \quad $a_0 \leftarrow \mathrm{RMSNorm}(h_0)$; \quad $h \leftarrow h_0$; \quad $\text{alive} \leftarrow \mathbf{1}_T$\;
+Initialize $s_{\text{ops}} \leftarrow \mathbf{0}_{T \times 3}$, $o_{\text{prev}} \leftarrow \mathbf{0}_{T \times 4}$, $\rho \leftarrow \mathbf{0}_T$, persistent KV banks $\{B_j\}_{j=0}^{C-1}$\;
+\For{$k = 0$ \KwTo $K-1$}{
+  \If{$\neg \mathrm{any}(\text{alive})$}{\textbf{break}}
+  $c \leftarrow c(s_k - \frac{1}{2}\Delta s_k)$; \quad $\eta \leftarrow \Delta s_k \cdot K_{\text{train}}$; \quad $h_{\text{in}} \leftarrow h + \mathbb{I}[k>0] r_k a_0$\;
+  Compute $\ell, P, \mathrm{op} \leftarrow \mathrm{Scheduler}(h, h_0, s_k, s_{\text{ops}}, o_{\text{prev}}, 1 - s_k, \psi(p), \rho)$\;
+  Update unbroken $\mathsf{L}^{(c)}$ recurrent state; write any persistent KV bank $B_j$ triggered at $s_k$\;
+  \uIf{training}{
+    Evaluate $\Delta_{\mathsf{L}}, \Delta_{\mathsf{G}}, \Delta_{\mathsf{R}}$ scaled by $\lambda_a(s_k)$\;
+    $\Delta \leftarrow \sum_{a<3} y_a \Delta_a + \sum_{a<3} (P_a - \mathrm{sg}(P_a))\,\mathrm{sg}(\Delta_a)$\;
+  }
+  \Else{
+    Execute \emph{only} selected tokens per operator (and skip $k$ if $\mathrm{op}_t = \mathsf{C}$)\;
+  }
+  $h \leftarrow h + \eta \Delta$; \quad update $\rho$, $s_{\text{ops}} \leftarrow s_{\text{ops}} + \Delta s_k \cdot \mathbf{1}_{\text{op}<3} \odot \text{alive}$, $\text{alive} \leftarrow \text{alive} \wedge (\mathrm{op} \neq \mathsf{C})$\;
+}
+\Return{$((\mathrm{RMSNorm}(h) E_{\text{ch}}^\top) E_{\text{tok}}^\top)$}
+\end{algorithm}
+
+Having resolved how a shared 4-operator VM maintains stability, unbroken memory, and exact long-range indexing, a second challenge remains: dynamic per-token programs save FLOPs on paper, yet naive GPU and edge runtimes often run no faster when tokens halt early. Section~\ref{sec:train_inf} turns \textsc{Counterpoint}'s routing into real wall-clock speedups.

@@ -1,0 +1,128 @@
+\documentclass[11pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[scale=0.88]{tgheros}
+\usepackage[scaled=0.88]{inconsolata}
+\usepackage[top=2.25cm,bottom=2.5cm,left=2.5cm,right=2.5cm]{geometry}
+\usepackage{microtype}
+\usepackage{parskip}
+\usepackage{hyphenat}
+\usepackage{amsmath,amssymb,amsfonts,mathtools}
+\usepackage{booktabs,array,multirow}
+\usepackage{graphicx}
+\usepackage[svgnames,table]{xcolor}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage[ruled,vlined,linesnumbered]{algorithm2e}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[most]{tcolorbox}
+
+\titleformat*{\paragraph}{\sffamily\bfseries}
+\titleformat*{\section}{\Large\sffamily\bfseries}
+\titleformat*{\subsection}{\large\sffamily\bfseries}
+\titleformat*{\subsubsection}{\normalsize\sffamily\bfseries}
+
+\DeclareCaptionLabelSeparator{custom}{}
+\DeclareCaptionFormat{custom}{{\sffamily\bfseries #1 #2}\hspace{0.35em}#3}
+\captionsetup{singlelinecheck=true,format=custom,labelsep=custom,font=small}
+\renewcommand{\arraystretch}{1.15}
+
+\SetAlCapFnt{\sffamily\bfseries}
+\SetAlCapNameFnt{\sffamily\small}
+
+\definecolor{bscolor}{HTML}{007AFF}
+\definecolor{fgcolor}{HTML}{333333}
+\definecolor{bgcolor}{HTML}{EEEEEE}
+\definecolor{textgray}{HTML}{6E6E73}
+
+\usepackage[
+  colorlinks=true,
+  linkcolor=bscolor,
+  citecolor=bscolor,
+  urlcolor=bscolor,
+  pdftitle={Thinking in Time, Not Layers: Per-Token Neural Virtual Machines for Language Modeling},
+  pdfauthor={Bhavesh B (TBCResearch)}
+]{hyperref}
+
+\AtBeginDocument{%
+  \urlstyle{sf}%
+  \def\UrlFont{\sffamily}%
+}
+
+\emergencystretch=3em
+\pagestyle{plain}
+
+\begin{document}
+
+\begin{tcolorbox}[
+  enhanced,
+  frame hidden,
+  colback=bgcolor,
+  left=0.6cm,
+  right=0.6cm,
+  top=0.6cm,
+  bottom=0.6cm,
+  arc=16pt,
+  before skip=0pt,
+  after skip=14pt,
+  grow to left by=1.5pt,
+  grow to right by=1.5pt
+]
+  \setlength{\parindent}{0pt}
+  {\raggedright\nohyphens
+    {\Huge\sffamily\bfseries Thinking in Time, Not Layers\par}
+    \vskip 0.25cm
+    {\Large\sffamily\mdseries\color{textgray} Per-Token Neural Virtual Machines for Language Modeling\par}
+    \vskip 0.3cm
+    {\sffamily\bfseries Bhavesh B\par}
+    \vskip 0.15cm
+    {\normalsize\sffamily TBCResearch\par}
+  }
+  \vskip 0.45cm
+  {\sffamily\color{fgcolor}\setlength{\parskip}{0pt}%
+  Standard Transformers execute every token through the same fixed stack of $L$ layers, spending identical compute and per-layer key--value (KV) memory on a closing parenthesis \texttt{):} and a semantic bottleneck such as \texttt{TypeError}. We ask whether fixed layer stacks can be replaced altogether by a weight-tied continuous-ODE neural virtual machine in which each token executes its own learned program on hardware. \textsc{Counterpoint} instantiates four shared primitives over an arbitrary test-time tick budget $K$: a signed-Householder Gated DeltaNet ($\mathsf{L}$), a 4-bank persistent multi-query attention core with Hymba sinks and an optional 3-level pre-RoPE Axis-Aligned Bounding-Box (AABB) sparse router ($\mathsf{G}$), a SwiGLU refinement FFN ($\mathsf{R}$), and a clock-blind commit halt ($\mathsf{C}$). At each continuous depth tick $s_k \in (0, 1]$, a strictly causal $O(1)$ controller conditioned on Fourier depth features and an elastic compute price $p$ selects one operator per token via straight-through counterfactual credit. Across controlled $29\text{M}$-parameter evaluations on $24.58\text{M}$ tokens, \textsc{Counterpoint-29M} outperforms matched Modern Transformer and Static Hybrid controls with $18\%$ fewer operations and $9\times$ smaller KV. Trained from scratch for $\sim$\$60 cloud compute ($498.8\text{M}$ pretraining tokens plus $50.5\text{M}$ SmolTalk SFT tokens; $0.18\times$ Chinchilla), \textsc{Counterpoint-135M} reduces 5-domain mean perplexity from $30.78$ (Base-105M) to $16.03$ (Base-500M) and $14.22$ (SFT-500M), holds $14.41$ PPL at $2\times$ out-of-distribution depth ($K=32$), and retrieves $100\%$ ($3/3$) needles across $2{,}097{,}152$ tokens in $2.03\,\text{GiB}$ KV memory ($0.864\,\text{ms/tick}$) on an $8\,\text{GB}$ GPU. On Apple M4 (MLX INT4, $97.3\,\text{MB}$ footprint), true single-operator dispatch turns $p$ into a $+53.5\%$ wall-clock speedup (from $104.3$ to $160.1\,\text{tok/s}$), while training-free \textsc{LoopCD} lifts $55.25\,\text{MB}$ packed INT4 weights past unquantized BF16.\par}
+\end{tcolorbox}
+
+\input{sections/01_intro}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig1_architecture.pdf}
+  \caption{Architectural comparison between a standard fixed $L$-layer Transformer and the \textsc{Counterpoint} Continuous-ODE Neural Virtual Machine. (a) Standard Transformers route both \texttt{):} and \texttt{TypeError} through all $L$ distinct layer stacks and store $L$ separate KV caches ($12\text{--}37\,\text{KB/tok}$). (b) \textsc{Counterpoint} replaces the stack with a single weight-tied 4-operator core integrated over continuous depth $s_k \in (0,1]$ with step scaling $\Delta s$, Fourier depth features $\phi(s_k)$, $h_0$ reinjection, and a causal instruction scheduler dispatching $\{\mathsf{L}, \mathsf{G}, \mathsf{R}, \mathsf{C}\}$ across Gated DeltaNet, 4-bank persistent MQA with a 3-level AABB tree ($1{,}024\,\text{B/tok}$), SwiGLU refine ($10{,}240$-wide), and clock-blind commit halting. Bottom strip: live Apple M4 INT4 traces showing \texttt{):} halting in 6 compute steps ($5.06\,\text{ms}$) versus \texttt{TypeError} executing all 16 ticks ($10.03\,\text{ms}$).}
+  \label{fig:arch}
+\end{figure}
+
+\input{sections/02_architecture}
+\input{sections/03_training_inference}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig2_m4_trace_and_dial.pdf}
+  \caption{Live Apple M4 MLX INT4 ($97.3\,\text{MB}$) per-token execution trace and elastic compute-price speedup. (a) Measured 16-tick $\mathsf{L}/\mathsf{G}/\mathsf{R}/\mathsf{C}$ opcode traces on a Python snippet: syntax tokens (\texttt{):}, \texttt{\textbackslash n}, \texttt{")}, \texttt{:}) halt in $5\text{--}6$ ticks ($4.43\text{--}5.23\,\text{ms}$), executing $2.15\times$ faster per token than full 16-tick semantic tokens ($9.80\text{--}12.59\,\text{ms}$). (b) Decode throughput versus compute price $p$: true single-operator dispatch turns $\mathsf{C}$ early exits into a live $+53.5\%$ speedup (from $104.3$ to $160.1\,\text{tok/s}$ at $K=16$), whereas zero-sync masked execution remains flat (from $99.1$ to $99.4\,\text{tok/s}$); reduced-tick \textsc{LoopCD} reaches $133.9\,\text{tok/s}$ ($K=12$) and $187.2\,\text{tok/s}$ ($K=8$).}
+  \label{fig:m4}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig3_scaling_and_loopcd.pdf}
+  \caption{Scratch scaling from Base-105M to SFT-500M, $2\times$ out-of-distribution depth extrapolation, and training-free \textsc{LoopCD} quantization recovery. (a) Five-domain mean perplexity (top) and top-1 accuracy (bottom) across $K \in \{6, 12, 16, 20, 32\}$, showing SFT-500M holding $14.22\text{--}14.41$ PPL and $55.3\%$ peak accuracy through $2\times$ OOD depth ($K=32$). (b) Top: on SFT-105M ($K=16$), training-free \textsc{LoopCD} enables $55.3\,\text{MB}$ INT4 VM weights ($25.11$ PPL and $50.4\%$ accuracy eager; $25.24$ and $49.6\%$ CUDA-Graph) to beat unquantized BF16 ($26.13$ and $48.6\%$). Bottom: $K=12$ with \textsc{LoopCD} ($25\%$ fewer FLOPs) outperforms uncontrasted $K=16$ on Base-105M ($30.18$ vs.\ $30.78$) and Base-500M ($14.06$ vs.\ $16.03$).}
+  \label{fig:scaling}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig4_kv_and_2m_sparse.pdf}
+  \caption{Two-million-token KV-cache footprint and 3-level AABB sparse global retrieval latency and recall on a single $8\,\text{GB}$ RTX~4000. (a) Log-scale BF16 KV memory at $2{,}097{,}152$ tokens: \textsc{Counterpoint-135M} uses $2.03\,\text{GiB}$ with the AABB index ($1{,}024\,\text{B/tok}$ raw 4-bank; $1{,}040.25\,\text{B/tok}$ indexed), $12\text{--}36\times$ smaller than Qwen2.5-0.5B ($24\,\text{GB}$), SmolLM2-135M ($45\,\text{GB}$), Llama-3.2-1B ($64\,\text{GB}$), and GPT-2 ($72\,\text{GB}$), and is the only model fitting within the $8\,\text{GB}$ VRAM limit. (b) Global attention latency per tick and needle recall: 3-level AABB sparse global attention stays flat at $0.587\text{--}0.864\,\text{ms/tick}$ with $100\%$ ($3/3$) recall up to $2\text{M}$ tokens ($22.4\times$ faster than dense MQA at $256\text{K}$, while dense MQA hits OOM at $1\text{M}$ and $2\text{M}$).}
+  \label{fig:kv2m}
+\end{figure}
+
+\input{sections/04_experiments}
+\input{sections/05_discussion}
+\input{sections/06_related_work}
+
+\bibliographystyle{abbrvnat}
+\bibliography{references}
+
+\end{document}

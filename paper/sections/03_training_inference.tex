@@ -1,0 +1,75 @@
+\section{Training Recipe and Native Inference Systems}
+\label{sec:train_inf}
+
+Dynamic token routing introduces an immediate systems tension: skipping operators in an eager loop incurs host dispatch and kernel-launch overhead, whereas branchless CUDA Graphs execute masked branches anyway. Closing this gap requires aligning optimization, speculative rollback, quantization packing, and single-operator hardware dispatch with the virtual machine's native primitives.
+
+\subsection{Muon+AdamW Pretraining, WSD Schedule, and SmolTalk SFT}
+\label{sec:train_recipe}
+
+\paragraph{Hybrid Spectral Optimization.}
+Because the VM reuses $4$ operator cores across $16$ ticks, ill-conditioned operator matrices compound across depth. We train all 2D weight matrices inside the $\mathsf{L}$, $\mathsf{G}$, and $\mathsf{R}$ cores with $\min(m, n) \ge 32$ using Muon~\citep{jordan2024muon} with Nesterov momentum ($\mu = 0.95$), 5-step quintic Newton--Schulz orthogonalization ($a=3.4445$, $b=-4.7750$, $c=2.0315$), and Moonlight RMS-matched update scaling $0.2\sqrt{\max(m, n)}$~\citep{liu2025muon} ($\eta_{\text{muon}} = 1.5 \times 10^{-3}$, weight decay $0.05$). Embeddings, normalization weights, scheduler parameters, and Fourier depth modules use AdamW~\citep{loshchilov2019adamw} ($\eta_{\text{adamw}} = 1.0 \times 10^{-3}$, $\beta = (0.9, 0.95)$).
+
+\paragraph{WSD Schedule, Streaming Mixture, and \$60 Budget.}
+We apply a Warmup-Stable-Decay (WSD) schedule with $2\%$ linear warmup, a constant plateau, and a $20\%$ cosine decay tail down to $0.02\times$ peak learning rate. Pretraining streams six Parquet corpora (Ultra-FineWeb $30\%$, Ultra-FineWeb-L3 multi-style $20\%$ and QA $15\%$, UltraData-Math $15\%$, UltraData-Code Python $10\%$, and FineWeb-Edu $10\%$) at sequence length $T = 2{,}048$ and global batch $524{,}288$ tokens per step (micro-batch $16$, gradient accumulation $16$). To prevent grid overfitting, training samples $K \sim \mathrm{Uniform}\{10, \dots, 18\}$ with Dirichlet($\alpha = 4.0$) spacings ($25\%$ uniform grids), draws $p \sim \mathrm{Uniform}[0, 0.025]$ after warmup, and linearly anneals Gumbel noise from $1.0$ to $0.10$. Scaling from Base-105M ($104.6\text{M}$ base plus $28.0\text{M}$ SFT tokens) to Base-500M ($\sim 498.8\text{M}$ base tokens) and SFT-500M (plus $50.5\text{M}$ assistant-masked SmolTalk SFT tokens) required $\sim$\$60 total cloud compute.
+
+\subsection{Training-Free \textsc{LoopCD} Contrastive Depth Decoding}
+\label{sec:loopcd}
+
+Early ODE ticks ($s = 0.5$) capture surface syntax while terminal ticks ($s = 1.0$) resolve deeper constraints, yet aggressive INT4 quantization or reduced tick budgets ($K=12$) dampens that late-tick update. Adapting \textsc{LoopCD}~\citep{liu2026loopcd} to continuous depth, \textsc{Counterpoint} contrasts terminal state $h_t^{(K)}$ against midpoint $h_t^{(b)}$ ($b = \max(1, \lfloor K/2 \rfloor)$) with gain $\omega > 0$ at zero training cost across three variants:
+\begin{itemize}[leftmargin=1.5em,itemsep=0.2em]
+  \item \textbf{Post-norm hidden contrast (default):} Contrasts post-norm states prior to the shared LM head, adding \emph{zero} extra vocabulary projections:
+  \begin{equation}
+    u_{\text{cd}} = \mathrm{RMSNorm}(h_t^{(K)}) + \omega \big(\mathrm{RMSNorm}(h_t^{(K)}) - \mathrm{RMSNorm}(h_t^{(b)})\big), \quad
+    z_t = (u_{\text{cd}} E_{\text{ch}}^\top) E_{\text{tok}}^\top.
+  \end{equation}
+  \item \textbf{RMS-matched hidden contrast:} Computes $\tilde{h} = h_t^{(K)} + \omega(h_t^{(K)} - h_t^{(b)})$ and rescales by $\mathrm{RMS}(h_t^{(K)}) / \mathrm{RMS}(\tilde{h})$ prior to final normalization (also used in our dynamic loop adapter).
+  \item \textbf{Margin-gated logit contrast:} Derives terminal top-2 margin $m = p_{(1)} - p_{(2)}$ from $z_f, z_e \in \mathbb{R}^V$ and applies adaptive contrast~\citep{liu2026loopcd}:
+  \begin{equation}
+    z_{\text{cd}} = z_f + \omega_{\max}(1 - m)(z_f - z_e).
+  \end{equation}
+\end{itemize}
+Empirically (Section~\ref{sec:experiments}), post-norm hidden contrast ($\omega = 0.35$) lifts $55.25\,\text{MB}$ packed INT4 weights past stock BF16 without adding vocabulary projection GEMMs.
+
+\subsection{Zero-Rollback \textsc{Floodgates} and Zero-Shot ODE Self-Speculation}
+\label{sec:floodgates}
+
+\paragraph{Recurrent State Rollback Overhead.}
+Applying speculative decoding~\citep{leviathan2023speculative} to a hybrid VM introduces a structural complication: verifying $W+1$ draft tokens in parallel mutates the GDN matrix state $S_t$ inside $\mathsf{L}$ across all $W+1$ steps. Naive decoders must either clone the full multi-tick cache before every step or rerun a serial commit pass over the $a \le W$ accepted tokens, erasing much of the speculative gain.
+
+\paragraph{Trajectory-Emitting Triton GDN Kernel and Dual Draft Modes.}
+Instead, our custom trajectory-emitting Triton GDN verify kernel emits the full per-step state trajectory $S_{\text{traj}} \in \mathbb{R}^{B \times H_L \times (W+1) \times D_k \times D_v}$ and convolution history during the single parallel verify pass (Algorithm~\ref{alg:zero_rollback}). Upon accepting $a \in \{0, \dots, W\}$ tokens (exact greedy or Leviathan rejection sampling), the cache slices $S_{\text{traj}}[:, :, a]$ and the 3-token convolution window in $O(1)$, while persistent KV banks simply rewind their active length pointer to $T_{\text{past}} + a + 1$. This supports two lossless regimes:
+\begin{enumerate}[leftmargin=1.5em,itemsep=0.2em]
+  \item \textbf{Zero-Shot ODE Self-Speculation:} \textsc{Counterpoint} drafts $W$ tokens at shallow depth $K_{\text{draft}} \in \{4, 6, 8\}$ (optionally boosted by \textsc{LoopCD}) using shallow tensor-reference snapshots, then verifies at $K_{\text{target}} = 16$ with zero training and zero extra parameters.
+  \item \textbf{Trained \textsc{Floodgates} Drafter:} Adapts \textsc{Floodgates}~\citep{suleymanzade2026floodgates} with rank-$32$ draft-only LoRA adapters and mask slots reading the deepest verified persistent KV bank ($256\,\text{B/tok}$) and rolling a non-mutating copy of the deepest GDN state.
+\end{enumerate}
+
+\begin{algorithm}[t]
+\caption{Zero-Rollback Parallel Self-Speculative Verification Step}
+\label{alg:zero_rollback}
+\KwIn{Verified cache $\mathcal{C}$ of length $T_{\text{past}}$, last verified token $x_{\text{last}}$, draft depth $K_{\text{draft}}$ or \textsc{Floodgates} drafter}
+Draft $W$ candidate tokens $\hat{x}_{1:W}$ (with proposal distributions $q_{1:W}$) reading $\mathcal{C}$ non-destructively\;
+Form verify batch $V \leftarrow [x_{\text{last}}, \hat{x}_1, \dots, \hat{x}_W] \in \mathbb{N}^{1 \times (W+1)}$\;
+Run single full-depth parallel pass $\mathcal{M}(V, \mathcal{C}, K_{\text{target}})$ emitting $S_{\text{traj}}$, conv history, and $z_{0:W}$\;
+Accept prefix $a \in \{0,\dots,W\}$ and sample bonus token $x_{\text{bonus}}$ (exact greedy or rejection sampling)\;
+Rewind persistent KV banks to length $T_{\text{past}} + a + 1$\;
+Roll back GDN state per tick in $O(1)$ by slicing $S_{\text{traj}}[:, :, a]$ and the conv window\;
+Emit $[\hat{x}_{1:a}, x_{\text{bonus}}]$ and set $x_{\text{last}} \leftarrow x_{\text{bonus}}$\;
+\end{algorithm}
+
+\subsection{CUDA-Graph Static Decode and Vertical-Packed Triton W4A16 GEMV}
+\label{sec:cuda_int4}
+
+\paragraph{CUDA-Graph Capture.}
+Eager Python dispatch over $K=16$ ticks stalls single-token generation. Our static CUDA-Graph runner preallocates static KV banks, GDN states, convolution buffers, GPU-resident position indices, attention masks, and a mutable compute-price buffer, capturing the full $K$-tick loop, bank writes, RoPE indexing, and \textsc{LoopCD} contrast inside a single CUDA Graph.
+
+\paragraph{Vertical-Packed Triton W4A16 GEMV.}
+To shrink VM weights without sacrificing CUDA-Graph speed, we apply symmetric groupwise INT4 quantization (group size $64$) to $29$ eligible VM linear layers, compressing $207.98\,\text{MB}$ to $55.25\,\text{MB}$ ($3.76\times$). Rather than row-major nibble packing that forces strided activation loads during single-token decode, \emph{vertical N-packing} packs $[N, K]$ matrices into $[N/8, K]$ 32-bit integers ($8$ output rows per word along contiguous $K$) with FP16 group scales $[N, K/64]$. Our Triton~\citep{tillet2019triton} GEMV kernel loads each activation tile $x[k]$ once in a single contiguous vector read, streams packed weights coalesced along $K$, and uses $4$-way split-$K$ parallelism (block width $256$) with atomic-free fp32 partial reduction on wide-$K$ matrices such as the $10{,}240 \to 768$ down-projection inside $\mathsf{R}$.
+
+\subsection{Apple Silicon MLX INT4 Runtime: Masked vs.\ Single-Op Dispatch}
+\label{sec:mlx_runtime}
+
+For edge serving in Apple unified memory, our standalone zero-PyTorch runtime loads safetensors weights directly into MLX~\citep{hannun2023mlx} ($97.29\,\text{MB}$ total INT4, $61.05\,\text{MB}$ VM cores, $0.06\text{--}0.19\,\text{s}$ load), splitting the fused attention input projection into separate KV and Q-gate matrices so all attention projections execute via 4-bit quantized matrix multiplication (group size $64$) while embeddings and the scheduler remain in FP16.
+
+Our initial MLX kernel executed all three operators in a branchless graph and masked unselected outputs. Raising the compute-price dial from $p=0.0$ to $p=0.05$ yielded \emph{zero} wall-clock gain (from $99.1$ to $99.4\,\text{tok/s}$), because every token still paid for the $20{,}480$-wide gate-up projection of $\mathsf{R}$. Switching single-token decode to \emph{true single-operator dispatch} (advancing the $O(1)$ GDN state and any bank writes, dispatching \emph{only} the winning operator among $\mathsf{L}$, $\mathsf{G}$, and $\mathsf{R}$, and exiting the tick loop immediately on $\mathsf{C}$) skips $\mathsf{R}$ on $\sim 70\%$ of ticks and converts $p=0.05$ into a $+53.5\%$ speedup (from $104.3$ to $160.1\,\text{tok/s}$, Figure~\ref{fig:m4}). Masked skipping saves FLOPs only on paper; true single-operator dispatch plus immediate halting is required to realize elastic compute savings in wall-clock time.
+
+With the continuous-ODE architecture and its GPU and Apple Silicon runtimes in place, Section~\ref{sec:experiments} evaluates our four driving questions across controlled $29\text{M}$ baselines, scratch $135\text{M}$ scaling, $2\text{M}$-token retrieval, and hardware benchmarks.

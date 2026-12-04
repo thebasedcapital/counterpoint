@@ -1,0 +1,62 @@
+\section{Related Work}
+\label{sec:related_work}
+
+Sequence modeling efficiency has largely progressed along two independent axes: \emph{depth efficiency}, which reuses parameters across recurrent steps to decouple computation from model size, and \emph{sequence-mixing efficiency}, which replaces quadratic attention with linear recurrences and compact or sparse key--value caches. Each axis encounters a distinct limitation: homogeneous block repetition and state drift in looped Transformers, and token-agnostic schedules or algebraic state-tracking restrictions in linear hybrids. Counterpoint unifies both axes within a single per-token heterogeneous neural virtual machine (Table~\ref{tab:related_comparison}).
+
+\begin{table}[t]
+\centering
+\caption{Architectural positioning of Counterpoint against representative looped, adaptive-compute, and hybrid sequence models. \emph{Depth-Const.\ KV}: KV cache size remains invariant under test-time loop extrapolation.}
+\label{tab:related_comparison}
+\footnotesize
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Architecture} & \textbf{Weight-Tied} & \textbf{Per-Token} & \textbf{Causal $O(1)$} & \textbf{Depth-Const.} & \textbf{Signed GDN} \\
+& \textbf{Cont.\ ODE} & \textbf{Hetero.\ Ops} & \textbf{Halt / Price} & \textbf{KV Cache} & \textbf{$\beta \in (0,2)$} \\
+\midrule
+Universal Transformer~\citep{dehghani2019universal} & Discrete loop & \text{--} & ACT (per-tok) & \text{--} & \text{--} \\
+Huginn / Recurrent Depth~\citep{geiping2025huginn} & Discrete loop & \text{--} & \text{--} & \text{--} & \text{--} \\
+Ouro / LoopLM~\citep{zhu2025ouro} & Discrete loop & \text{--} & Entropy exit & \text{--} & \text{--} \\
+Mixture-of-Recursions~\citep{bae2025mor} & Discrete loop & \text{--} & Router (step-0 KV) & \checkmark & \text{--} \\
+Mixture-of-Depths~\citep{raposo2024mod} & \text{--} & \text{--} & Top-$k$ (non-causal) & \text{--} & \text{--} \\
+Hymba / Jamba~\citep{dong2025hymba,lieber2024jamba} & \text{--} & Static hybrid & \text{--} & \text{--} & \text{--} \\
+Gated DeltaNet~\citep{yang2025gateddeltanet} & \text{--} & \text{--} & \text{--} & \text{--} & $\beta \in (0,1)$ \\
+\textbf{Counterpoint (Ours)} & \checkmark & \checkmark\ ($\mathsf{L/G/R/C}$) & \checkmark & \checkmark\ (4-bank) & \checkmark \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Looped and Continuous-Depth Models}
+\label{sec:rw_looped}
+
+Weight tying across depth dates back to \emph{Universal Transformers}~\citep{dehghani2019universal}, which iterate a shared block with adaptive halting, and \emph{ALBERT}~\citep{lan2020albert}, which ties encoder parameters to reduce memory footprint. \citet{giannou2023looped} established that looped Transformers can emulate general instruction-set computers, while \emph{Neural ODEs}~\citep{chen2018neural} framed discrete layers as continuous trajectories $\mathrm{d}h/\mathrm{d}s = f_\theta(h, s)$ amenable to adaptive integration.
+
+Scaling weight-tied depth to language modeling exposes a recurring stability constraint: discrete loops improve parameter efficiency yet degrade when evaluated beyond their training horizon. Recent recurrent-depth models address this challenge from complementary angles. \emph{Huginn}~\citep{geiping2025huginn} trains a 3.5B recurrent core with randomized loop counts and truncated backpropagation through time; \emph{Inner Thinking Transformer (ITT)}~\citep{chen2025itt} introduces residual thinking anchors and step encodings; \emph{COCONUT}~\citep{hao2024coconut} chains latent thoughts prior to decoding; \emph{Ouro (LoopLM)}~\citep{zhu2025ouro} regularizes exit gates toward a uniform prior to prevent depth collapse; and \emph{Mixture-of-Recursions (MoR)}~\citep{bae2025mor} routes tokens across variable recursion counts with shared KV caches. Accompanying theory characterizes input-recall conditions for looped attractivity~\citep{labovich2026stability}, fixed-point convergence halting (\emph{FPRM})~\citep{movahedi2026fprm}, fast-weight optimizer interpretations (\emph{OperLoop})~\citep{huang2026operloop}, progress-fluctuation step scaling (\emph{TAPS})~\citep{wang2026taps}, cross-budget safety alignment (\emph{SafeBridge})~\citep{wang2026safebridge}, and detached deep supervision (\emph{TRMP})~\citep{salvatori2026trmp}. More recently, \emph{MoLo}~\citep{curvo2026molo} unties continuous depth grids across modalities with $h_0$ reinjection, \emph{LiFT}~\citep{derakhshani2026lift} supervises flow-matching paths across steps, and \emph{LoopCD}~\citep{liu2026loopcd} achieves training-free reasoning gains by contrasting intermediate recurrent states.
+
+\paragraph{Distinction from Counterpoint.}
+Each looped architecture above iterates a \emph{homogeneous} Transformer block (self-attention paired with an FFN), deciding at most how many iterations a token executes or which modality grid it follows. Counterpoint instead decomposes the shared machine into four heterogeneous primitives $\{\mathsf{L}, \mathsf{G}, \mathsf{R}, \mathsf{C}\}$ integrated over continuous ODE depth $s_t \in [0, 1]$ with Fourier clock conditioning, decoupled per-operator clocks, and $h_0$ reinjection. Tokens thus compose distinct operator programs rather than repeating one fixed block, while preserving compatibility with training-free ODE-midpoint LoopCD~\citep{liu2026loopcd}.
+
+\subsection{Adaptive Computation, Early Exit, and Loop Grafting}
+\label{sec:rw_adaptive}
+
+Early adaptive-compute formulations, beginning with \emph{ACT}~\citep{graves2016adaptive} and \emph{PonderNet}~\citep{banino2021pondernet}, model halting as a scalar geometric stopping process over homogeneous recurrent steps. In fixed-depth Transformers, \emph{CALM}~\citep{schuster2022calm} and \emph{LayerSkip}~\citep{elhoushi2024layerskip} exit early via confidence margins or layer dropout, \emph{FlexiDepth}~\citep{luo2025flexidepth} adapts layer skipping to pretrained LLMs, and \emph{Mixture-of-Depths (MoD)}~\citep{raposo2024mod} drops tokens via top-$k$ routing. \citet{hammar2026optimal} further establish that optimal stopping under compute budgets takes a monotone threshold form.
+
+Three practical constraints limited these mechanisms in autoregressive serving. First, sequence-wide top-$k$ routing~\citep{raposo2024mod,bae2025mor} leaks future-token statistics during training and cannot operate at unit decode batch length ($T=1$). Second, auxiliary load-balancing penalties distort language modeling gradients~\citep{wang2024auxlossfree,deepseek2024v3}. Third, \emph{BlockFFN}~\citep{song2025blockffn} and \emph{vSkipper}~\citep{vskipper2026} show that naive ragged token skipping in batched inference introduces host-synchronization overhead that often runs slower than dense execution. Counterpoint addresses all three issues: its causal $O(1)$ scheduler trains via straight-through Gumbel counterfactual credit~\citep{jang2017gumbel} and auxiliary-loss-free bias updates~\citep{wang2024auxlossfree,deepseek2024v3}, while runtime execution pairs GPU-predicated CUDA Graphs with single-operator dispatch on Apple Silicon.
+
+When retrofitting frozen pretrained LLMs, \emph{LoopUS}~\citep{park2026loopus} and \emph{UpLoop}~\citep{chen2026uploop} expand layer stacks via homogeneous loop upcycling, whereas \citet{titus2026loop} introduce zero-initialized workspace entry gates that preserve bit-exact single-pass behavior at initialization. Counterpoint extends both directions: our \emph{Dynamic Loop Adapter} grafts our causal, price-conditioned $\mathsf{C}$ scheduler onto zero-initialized workspace entry~\citep{titus2026loop} so frozen models learn per-token halting, while our Hugging Face VM upcycling folds 24-layer and 64-layer hybrid checkpoints down into fewer shared cores with $2\times$ smaller KV caches.
+
+\subsection{Linear RNNs, Hybrid Architectures, and Compact KV Caches}
+\label{sec:rw_hybrids}
+
+Linear-time sequence mixers, including \emph{Gated Linear Attention (GLA)}~\citep{yang2024gla}, \emph{Mamba-2} via Structured State Space Duality~\citep{dao2024mamba2}, and \emph{Gated DeltaNet (GDN)}~\citep{yang2025gateddeltanet} alongside decoupled erase--write variants (\emph{GDN-2}~\citep{hatamizadeh2026gdn2}), maintain $O(1)$ recurrent state per token. Yet algebraic analyses by \citet{grazzi2025negative}, \emph{DeltaProduct}~\citep{siems2025deltaproduct}, and \emph{StateBench}~\citep{petty2026statebench} show that strictly positive transition eigenvalues ($\beta_t \in (0, 1)$) confine linear RNNs to aperiodic monoids and fail non-Abelian permutation tracking. Counterpoint lifts this restriction inside $\mathsf{L}$ via signed-Householder transitions $\beta_t \in (0, 2)$.
+
+To recover exact long-range retrieval, hybrid architectures such as \emph{Jamba}~\citep{lieber2024jamba}, \emph{Zamba2}~\citep{glorioso2024zamba2}, \emph{Hymba}~\citep{dong2025hymba}, \emph{Nemotron-H}~\citep{nvidia2025nemotronh}, and \emph{Kimi Linear}~\citep{kimiteam2025linear} combine linear mixers or SSMs with softmax attention. However, every static hybrid fixes a uniform layer ratio or parallel head split across all tokens, spending full global attention and dense FFN compute on trivial punctuation. Counterpoint instead promotes sequence mixing ($\mathsf{L}$), global retrieval ($\mathsf{G}$), and refinement ($\mathsf{R}$) into runtime per-token instructions.
+
+For KV-cache efficiency, Counterpoint builds on \emph{MQA}~\citep{shazeer2019mqa}, \emph{GQA}~\citep{ainslie2023gqa}, \emph{DeepSeek-V2 MLA}~\citep{deepseek2024v2}, cross-layer sharing (\emph{YOCO}~\citep{sun2024yoco}, \emph{CLA}~\citep{brandon2024cla}), and shared memory in looped Transformers~\citep{monea2026shared}. Refreshing 4 persistent MQA banks across depth ($1{,}024\text{ B/tok}$, invariant to $K$) avoids both linear KV growth and stale step-0 caches. To reach two-million-token contexts, our 3-level pre-RoPE Axis-Aligned Bounding-Box $(k_{\min}, k_{\max})$ router extends page-level query-aware bounds (\emph{Quest}~\citep{tang2024quest}) and hierarchical sparse attention (\emph{NSA}~\citep{yuan2025nsa}): unlike mean-pooled centroids whose signal-to-noise ratio collapses on single-token needles across thousands of tokens, exact coordinate-wise box upper bounds add only $+16.25\text{ B/tok}$ while preserving $100\%$ needle recall at $2{,}097{,}152$ tokens. Across domains, \emph{PENNe}~\citep{dick2026penne} applies an analogous range decomposition to biomolecular potentials via short-range versus long-range splitting, confining origin springs, and many-body residual supervision. Our cross-domain transfer experiments test each of those mechanisms directly against Counterpoint's $\mathsf{L}$, $\mathsf{G}$, and $\mathsf{R}$ operator split.
+
+\subsection{Speculative Decoding, Optimizers, and Edge Runtimes}
+\label{sec:rw_systems}
+
+Lossless \emph{Speculative Decoding}~\citep{leviathan2023speculative} verifies drafts from an auxiliary model in parallel; \emph{Medusa}~\citep{cai2024medusa} and \emph{EAGLE}~\citep{li2024eagle} replace the external drafter with auxiliary heads or feature-level autoregression; \emph{Draft \& Verify}~\citep{zhang2024draftverify} and \emph{LayerSkip}~\citep{elhoushi2024layerskip} skip fixed Transformer layers; and \emph{Floodgates}~\citep{suleymanzade2026floodgates} adapts parallel masked multi-token drafting with low-rank adapters~\citep{hu2022lora} to looped models. Naive shallow drafting in a hybrid ODE VM risks corrupting shared KV banks or mutating the $\mathsf{L}$ state on rejected tokens. Counterpoint resolves both via zero-parameter ODE self-speculation ($K_{\text{draft}} < K_{\text{target}}$) backed by a trajectory-emitting GDN rollback kernel, alongside Zero-Rollback Floodgates reading verified persistent KV banks.
+
+Finally, training Counterpoint combines Newton--Schulz polar-orthogonalized \emph{Muon}~\citep{jordan2024muon,liu2025muon} for 2D operator matrices with AdamW~\citep{loshchilov2019adamw} and Warmup-Stable-Decay schedules~\citep{hu2024minicpm}, benchmarked against compact open baselines such as SmolLM2~\citep{allal2025smollm2}. At inference time, custom \emph{Triton} kernels~\citep{tillet2019triton} accelerate chunkwise WY DeltaNet, predicated Split-K MQA inside CUDA Graphs, and vertical-packed W4A16 GEMV, while native \emph{MLX}~\citep{hannun2023mlx} execution turns per-token operator routing and $\mathsf{C}$ halting into verified wall-clock speedups on Apple Silicon.

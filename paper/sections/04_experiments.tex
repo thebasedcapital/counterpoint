@@ -1,0 +1,332 @@
+\section{Experiments}
+\label{sec:experiments}
+
+We evaluate \textsc{Counterpoint} across seven experimental axes: controlled 29M architecture ablations and algorithmic state tracking (Section~\ref{sec:exp_30m}), scratch scaling and out-of-distribution depth generalization on \textsc{Counterpoint-135M-Max} (Section~\ref{sec:exp_135m}), native serving on Apple M4 and NVIDIA RTX~4000 (Section~\ref{sec:exp_hardware}), training-free \textsc{LoopCD} recovery and zero-shot ODE self-speculation (Section~\ref{sec:exp_loopcd_spec}), two-million-token sparse retrieval on an 8\,GB GPU (Section~\ref{sec:exp_2m}), non-destructive dynamic loop grafting onto a frozen Transformer (Section~\ref{sec:exp_adapter}), and cross-domain physics mechanisms adapted from neural molecular potentials (Section~\ref{sec:exp_penne}).
+
+\subsection{Controlled 29M Architecture Ablations and Algorithmic State Tracking}
+\label{sec:exp_30m}
+
+To isolate architectural differences from optimizer or data confounds, we train 29M-parameter models from scratch under identical conditions on deterministic DataDecide DCLM shards: AdamW~\citep{loshchilov2019adamw} ($\text{lr}=6\times 10^{-4}$, cosine decay to $0.1\times$, weight decay $0.1$), seed $7$, half precision on an NVIDIA Quadro RTX~4000 ($8\,\text{GiB}$ VRAM), sequence length $512$, and effective batch size $8$ ($4{,}096\,\text{tok/step}$). For the 2,000-step ablation progression ($8.19\text{M}$ training tokens), we evaluate on a disjoint 64-batch held-out split ($262{,}144$ unseen tokens). For the 6,000-step endurance run ($24.58\text{M}$ training tokens), we evaluate on a separate disjoint 64-batch holdout. We compute paired bootstrap 95\% confidence intervals across the 64 held-out batches against two parameter-matched controls: a 6-layer Modern Transformer ($29.05\text{M}$ parameters, QK-Norm, RoPE, GQA, SwiGLU, $4{,}608\,\text{B/tok}$ KV) and a 6-layer Static GDN-Hybrid ($29.04\text{M}$ parameters, 4 Gated DeltaNet + 2 MQA + 6 SwiGLU layers, $512\,\text{B/tok}$ KV).
+
+\begin{table}[t]
+\centering
+\caption{Controlled 29M architecture progression on $8.19\text{M}$ DataDecide DCLM tokens (2,000 steps, disjoint 64-batch holdout). Adding signed Householder eigenvalues, Hymba sinks, and $h_0$ recall outperforms both matched controls with $9.0\times$ smaller KV than the Transformer and fewer ops/token; the multi-timescale + entropy variant is retained as an instructive negative result.}
+\label{tab:30m_progression}
+\small
+\setlength{\tabcolsep}{4.2pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrrl@{}}
+\toprule
+Model / Variant & Params & KV / tok & Ops / tok & Held-out NLL ($\downarrow$) & PPL ($\downarrow$) & $\Delta$ vs.\ 6L TFM [95\% CI] & Shuffled Penalty \\
+\midrule
+6L Modern Transformer & 29.05M & 4,608 B & 12.00 & 5.8959 & 363.56 & \text{--} & \text{--} \\
+6L Static GDN-Hybrid & 29.04M & 512 B ($9.0\times$) & 12.00 & 5.8072 & 332.67 & $-0.0888$ $[-0.0964, -0.0817]$ & \text{--} \\
+\midrule
+\textsc{Counterpoint-29M} (7-bank baseline) & 29.06M & 1,792 B ($2.6\times$) & 7.83 & 5.8610 & \text{--} & $-0.0489$ & $+0.1728$ nats \\
+\quad + 2-bank KV \& Triton WY & 29.04M & 512 B ($9.0\times$) & 7.62 & 5.8560 & 349.34 & $-0.0399$ $[-0.0458, -0.0339]$ & $+0.1945$ nats \\
+\quad \textbf{+ Signed $\beta$, Hymba sinks, $h_0$ recall} & \textbf{29.02M} & \textbf{512 B ($9.0\times$)} & \textbf{9.60} & \textbf{5.7994} & \textbf{330.09} & \textbf{$-0.0966$ $[-0.1052, -0.0881]$} & $+0.1941$ nats \\
+\quad + Multi-timescale \& entropy reg.\ (rejected) & 29.03M & 512 B ($9.0\times$) & 6.94 & 5.8492 & 346.96 & $-0.0467$ $[-0.0567, -0.0370]$ & $+0.2189$ nats \\
+\quad + 2-bank MLA latent KV & 29.03M & \textbf{256 B ($18.0\times$)} & 8.17 & 5.8409 & 344.09 & $-0.0551$ $[-0.0662, -0.0443]$ & $+0.1117$ nats \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Architecture Progression and Negative Ablation.}
+Table~\ref{tab:30m_progression} traces the progression across matched 29M runs. Compressing the 7-bank KV layout into 2 persistent banks with Triton WY Gated DeltaNet cuts KV memory by $9.0\times$ (from $4{,}608$ to $512\,\text{B/tok}$) and yields a $5.02\times$ CUDA-Graph decode speedup over eager execution ($24.25$ down to $4.83\,\text{ms/tok}$), yet still trails the Static GDN-Hybrid by $+0.0489$ nats. Diagnosing this gap pointed to three missing mechanisms: positive-only GDN eigenvalues ($\beta_t \in (0,1)$), unanchored residual accumulation without $h_0$ recall, and uncalibrated early halting. Introducing the 2-core Neural VM ($K=10$), signed Householder eigenvalues $\beta_t \in (0, 2)$, Hymba sink tokens~\citep{dong2025hymba}, fixed-point residual conditioning, and $h_0$ recall closes the gap and beats both controls at $5.7994$ NLL (PPL $330.09$), outperforming the 6L Modern Transformer by $-0.0966$ nats and the Static GDN-Hybrid by $-0.0078$ nats ($[-0.0141, -0.0014]$) with $20\%$ fewer ops/token. Replacing 2-bank MQA with DeepSeek-style 2-bank MLA~\citep{deepseek2024v2} ($c_{\text{kv}}=48, k_{\text{rope}}=16$) halves KV again to $256\,\text{B/tok}$ ($18.0\times$ below the Transformer) at $5.8409$ NLL.
+
+We also report an instructive negative result: adding a multi-timescale local operator alongside training-time TAPS~\citep{wang2026taps}, SafeBridge KL ($0.05$)~\citep{wang2026safebridge}, and an entropy floor of $0.35$ caused the scheduler to halt prematurely ($11.9\%$ $\mathsf{C}$ share compared to $0.9\%$ in the 2-core champion), regressing held-out NLL to $5.8492$ and flattening the compute-price dial ($7.04$ ops at $p=0$ to $6.94$ ops at $p=0.03$). We discarded those regularizers prior to scaling.
+
+\begin{table}[t]
+\centering
+\caption{25M-token 3-way endurance comparison ($6{,}000$ steps on DataDecide DCLM, disjoint 64-batch holdout). \textsc{Counterpoint-29M} leads both baselines at every horizon with zero overlapping 95\% CIs, $9.0\times$ smaller KV than the Transformer, and $18\%$ fewer ops/token ($9.86$ vs.\ $12.0$).}
+\label{tab:25m_endurance}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}rcccccl@{}}
+\toprule
+Tokens (Steps) & 6L TFM NLL (PPL) & StaticHybrid NLL (PPL) & Counterpoint NLL (PPL) & Ops / tok & CP $-$ TFM [95\% CI] & CP $-$ StaticHybrid [95\% CI] \\
+\midrule
+8.19M (2k) & 5.8316 (340.91) & 5.7368 (310.08) & \textbf{5.6899 (295.87)} & 9.66 & $-0.1417$ $[-0.1501, -0.1338]$ & $-0.0469$ $[-0.0549, -0.0390]$ \\
+16.38M (4k) & 5.4826 (240.47) & 5.4103 (223.71) & \textbf{5.3641 (213.60)} & 9.90 & $-0.1185$ $[-0.1262, -0.1108]$ & $-0.0462$ $[-0.0534, -0.0390]$ \\
+24.58M (6k) & 5.3330 (207.05) & 5.2608 (192.63) & \textbf{5.2342 (187.59)} & 9.86 & $-0.0987$ $[-0.1053, -0.0923]$ & $-0.0265$ $[-0.0335, -0.0197]$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{25M-Token Endurance and Batched GPU Serving.}
+Over $3\times$ longer training ($24.58\text{M}$ tokens, Table~\ref{tab:25m_endurance}), \textsc{Counterpoint-29M} maintains non-overlapping 95\% CIs over both controls at every checkpoint, finishing at $187.59$ PPL compared to $192.63$ for StaticHybrid ($-5.04$ PPL) and $207.05$ for the 6L Transformer ($-19.46$ PPL) while using $18\%$ fewer operations per token ($9.86$ vs.\ $12.0$). Permuting learned programs across tokens at $24.58\text{M}$ tokens increases NLL by $+0.1742$ nats ($5.3545$ to $5.5287$ on 16 batches), and sweeping compute price $p$ on frozen weights scales mean ops/token from $9.87$ ($p=0.0$) to $8.24$ ($p=0.01$) and $6.75$ ($p=0.025$). Inside our GPU-predicated Split-K Triton CUDA-Graph runner on RTX~4000 ($T=8{,}192$, $B=64$, half precision), Counterpoint steps in $16.40\,\text{ms}$ at $p=0$ and $14.03\,\text{ms}$ ($4{,}560\,\text{tok/s}$, a $14.5\%$ latency reduction) at $p=0.025$, running $4.08\times$ faster with $3.80\times$ less peak VRAM ($708.2\,\text{MB}$ vs.\ $2{,}688.3\,\text{MB}$) than the 6L Transformer ($57.30\,\text{ms}$).
+
+\begin{table}[t]
+\centering
+\caption{Algorithmic state tracking on StateBench $S_3$ (trained $T=48$, $2\times$ OOD $T=96$, $\sim 1.03\text{M}$ params) and latent 8-node MultiHopRecall (no CoT, $\sim 1.05\text{M}$ params). Signed Householder eigenvalues $\beta \in (0,2)$ yield a $+14.9$-point gain at the $T=96$ final position.}
+\label{tab:statebench}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\multicolumn{7}{c}{\textbf{Task 1: Non-Abelian $S_3$ Permutation Tracking (Trained $T=48$, Evaluated $T=96$)}} \\
+\midrule
+Model & Params & $T=48$ Acc / NLL & $T=96$ Acc & $T=96$ Late-Half & $T=96$ Final Pos & Learned Routing \\
+\midrule
+Control Transformer (6L) & 1.04M & 24.0\% / 1.594 & 19.7\% & 15.7\% & 12.5\% & Fixed 6 Attn \\
+StaticHybrid-6L & 1.01M & 42.1\% / 1.048 & 28.8\% & 17.2\% & 19.5\% & Fixed 4 GDN + 2 Attn \\
+Counterpoint ($\beta \in (0,1)$) & 1.03M & \textbf{46.4\%} / 0.904 & 33.1\% & 20.6\% & 19.5\% & 96.8\% $\mathsf{L}$ ($6.0$ ticks) \\
+\textbf{Counterpoint ($\beta \in (0,2)$)} & 1.03M & 46.0\% / \textbf{0.902} & \textbf{40.1\%} & \textbf{33.7\%} & \textbf{34.4\%} & \textbf{96.8\% $\mathsf{L}$ ($6.0$ ticks)} \\
+\midrule
+\multicolumn{7}{c}{\textbf{Task 2: Latent 8-Node MultiHopRecall (ID Hops $d \in \{1,2,3\}$, No CoT)}} \\
+\midrule
+Model & Params & ID Hops 1--3 Acc & Hop 1 / 2 / 3 & KV / tok & \multicolumn{2}{l}{Notes} \\
+\midrule
+Control Transformer (6L) & 1.04M & 14.8\% & 16.3 / 13.3 / 15.0\% & 3,072 B & \multicolumn{2}{l}{Near random chance ($12.5\%$)} \\
+StaticHybrid-6L & 1.01M & 12.4\% & 14.5 / 12.4 / 10.4\% & 512 B & \multicolumn{2}{l}{At random chance ($12.5\%$)} \\
+\textbf{Counterpoint (2-Bank MQA)} & 1.06M & \textbf{65.5\%} & \textbf{100.0 / 79.3 / 17.1\%} & \textbf{512 B} & \multicolumn{2}{l}{Constant KV across $K \in \{4..16\}$} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Autonomous Specialization on StateBench $S_3$ and Multi-Hop Recall.}
+Contrary to the expectation that dynamic routing compromises dense state tracking, Counterpoint's scheduler discovers without supervision that non-abelian $S_3$ composition is purely recurrent and routes $96.8\%$ of $T=96$ ticks to $\mathsf{L}$ (Table~\ref{tab:statebench}). Unlocking signed Householder eigenvalues $\beta \in (0, 2)$~\citep{petty2026statebench} improves $2\times$ OOD accuracy over $\beta \in (0, 1)$ by $+7.0$ percentage points overall ($40.1\%$ vs.\ $33.1\%$) and $+14.9$ points at the final position ($34.4\%$ vs.\ $19.5\%$). On latent MultiHopRecall without chain-of-thought, Counterpoint reaches $65.5\%$ in-distribution accuracy ($100.0\%$ 1-hop, $79.3\%$ 2-hop) at constant $512\,\text{B/tok}$ KV across $K \in \{4..16\}$, whereas both 6L baselines remain near $12.5\%$ chance. Because OOD hop tokens $d \in \{4, 5\}$ in MultiHopRecall introduced unseen token embeddings (scoring $2.7\%$), we evaluated a compositional pointer-to-sink probe ($N=14$ nodes, trained strictly on $d \in \{1,2,3\}$): frozen Counterpoint climbs from $0.0\%$ OOD accuracy at $T=4$ to $96.9\%$ at $T=8$ and $99.6\%$ at $T=12$ (holding $99.4\%$ at $T=24 = 3\times$ training depth), compared to $49.9\%$ for StaticHybrid and $50.8\%$ for the 6L Transformer.
+
+\subsection{Scaling Counterpoint-135M and Out-of-Distribution Depth}
+\label{sec:exp_135m}
+
+We test whether our 4-core flagship \textsc{Counterpoint-135M-Max} ($134.1\text{M}$ total parameters, $115.1\text{M}$ non-embedding VM parameters, $73{,}448$-token MiniCPM4.1 vocabulary, $1{,}024\,\text{B/tok}$ 4-bank KV) scales from scratch under a $\sim$\$60 total cloud budget using Muon+AdamW~\citep{jordan2024muon} and a Warmup-Stable-Decay schedule: scaling Base-105M ($104.6\text{M}$ tokens) and SFT-105M ($+28.0\text{M}$ SmolTalk SFT tokens) to Base-500M ($\sim 498.8\text{M}$ base tokens) and SFT-500M ($+50.5\text{M}$ SmolTalk SFT tokens).
+
+\begin{table}[t]
+\centering
+\caption{\textsc{Counterpoint-135M-Max} scratch scaling ($\sim$\$60 cloud budget). Cloud Val PPL is measured on held-out training shards at $K \in \{12, 16, 20\}$; 5-Domain Mean PPL, domain breakdown (at $K=16$ unless noted), and OOD depth scaling ($K=6..32$) are evaluated under a unified 5-domain benchmark.}
+\label{tab:135m_scaling}
+\small
+\setlength{\tabcolsep}{3.8pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+Checkpoint & Tokens & Cloud Val PPL ($K=12/16/20$) & 5-Dom.\ PPL ($K=16$) & Merge-Sort & Math Proof & Passkey 73914 & Routing ($\mathsf{L}/\mathsf{G}/\mathsf{R}/\mathsf{C}$ \%) \\
+\midrule
+Base-105M & 104.6M & 32.39 / 31.73 / 31.71 & 30.78 & 4.42 & 6.48 & 50.98 & 45.7 / 28.2 / 25.1 / 0.9 \\
+\textbf{Base-500M} & \textbf{$\sim$498.8M} & \textbf{13.84 / 14.76 / 15.70} & \textbf{16.03} (14.06\textsuperscript{\dag}) & \textbf{2.77} & 4.99 (4.64\textsuperscript{\ddag}) & 14.42 (7.75\textsuperscript{\dag}) & 39.1 / 20.0 / 38.6 / 2.4 \\
+SFT-105M & +28.0M SFT & 9.84 / 9.61 / 9.58 & 26.13 & 3.73 & 6.02 & 10.77 & 48.4 / 21.1 / 29.1 / 1.4 \\
+\textbf{SFT-500M} & \textbf{+50.5M SFT} & \textbf{6.34 / 6.26 / 6.25} & \textbf{14.22} (54.6\% Acc) & \textbf{2.17} & \textbf{3.95} (3.89\textsuperscript{*}) & \textbf{5.95} (\textbf{5.52}\textsuperscript{\S}) & 35.1 / 25.5 / 38.2 / 1.2 \\
+\midrule
+\multicolumn{8}{c}{\textbf{5-Domain Mean Perplexity Across Test-Time ODE Depth $K \in \{6, 8, 12, 16, 20, 32\}$ (OOD up to $2\times$ Train Depth)}} \\
+\midrule
+Model & $K=6$ & $K=8$ & $K=12$ & $K=16$ (Train) & $K=20$ (OOD) & $K=32$ ($2\times$ OOD) & Peak Top-1 Acc \\
+\midrule
+Base-105M & 61.96 & 33.85 & 32.19 & 30.78 & 31.02 & 30.95 & 43.65\% ($K=20$) \\
+Base-500M & 34.16 & 16.28 & \textbf{14.36} & 16.03 & 17.44 & 20.88 & 53.10\% ($K=12$) \\
+SFT-105M & 53.20 & 31.91 & 27.84 & 26.13 & 27.12 & 26.94 & 48.62\% ($K=16$) \\
+\textbf{SFT-500M} & 30.17 & 16.23 & 15.19 & \textbf{14.22} & 14.27 & 14.41 & \textbf{55.26\%} ($K=20$) \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{0.25em}
+\raggedright\footnotesize
+Notes: \textsuperscript{\dag}$K=12$ with adaptive-logit \textsc{LoopCD} ($\omega=0.50$). \textsuperscript{\ddag}$K=12$ stock. \textsuperscript{*}$K=32$ stock. \textsuperscript{\S}$K=16$ with post-norm \textsc{LoopCD} ($\omega=0.35$).
+\end{table}
+
+\paragraph{Scaling Trajectory and $2\times$ OOD Depth Stability.}
+Expanding base pretraining from $104.6\text{M}$ to $\sim 498.8\text{M}$ tokens cuts Cloud Val PPL ($K=16$) by over half: from $31.73$ to $14.76$ on base and from $9.61$ to $6.26$ on instruct (Table~\ref{tab:135m_scaling}, Figure~\ref{fig:scaling}a). Across the 5-domain evaluation (historical prose, Python merge-sort, quadratic math proof, passkey 73914, and chat), SFT-500M lowers mean PPL to $14.22$ ($54.60\%$ top-1 accuracy at $K=16$), improving Python merge-sort from $3.73$ to $2.17$, math proof from $6.02$ to $3.95$ ($3.89$ at $K=32$), passkey retrieval from $10.77$ to $5.95$ ($5.52$ with \textsc{LoopCD}), prose from $379.49$ to $182.15$, and chat from $133.05$ to $62.67$. Importantly, Base-500M and SFT-500M reveal an instructive depth-stability contrast: Base-500M peaks at $K=12$ ($14.36$) and drifts mildly to $20.88$ at $K=32$, whereas $50.5\text{M}$ SmolTalk SFT tokens stabilize SFT-500M at $14.22$ ($K=16$), $14.27$ ($K=20$), and $14.41$ ($K=32$, $2\times$ training depth) with $55.20\%$ top-1 accuracy.
+
+\begin{table}[t]
+\centering
+\caption{Routing causality ablations ($\Delta$NLL in nats vs.\ learned policy at $K=16$) and live compute-price Pareto sweep on \textsc{Counterpoint-135M-Max}.}
+\label{tab:causality_dial}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lccc|ccccc@{}}
+\toprule
+& \multicolumn{3}{c|}{\textbf{Causality Ablation ($\Delta$NLL, $+$nats $\uparrow$)}} & \multicolumn{5}{c}{\textbf{Live Compute-Price Dial ($p$): Mean Ops / 5-Domain PPL}} \\
+Checkpoint & Shuffled tokens & Ablate $\mathsf{L}$ & Ablate $\mathsf{R}$ ($\mathsf{R}\!\to\!\mathsf{C}$) & $p=0.0$ & $p=0.006$ & $p=0.025$ & $p=0.06$ & $p=0.10$ \\
+\midrule
+Base-105M & $+0.5813$ & $+3.3360$ & $+11.1842$ & 14.81 / 30.78 & 14.15 / 30.60 & 9.97 / 41.18 & 5.50 / 70.17 & 4.25 / 82.98 \\
+Base-500M & $+0.5804$ & $+7.6064$ & $+15.0319$ & 12.55 / 16.03 & 11.26 / 19.47 & 7.74 / 30.76 & 4.17 / 41.54 & 4.00 / 41.61 \\
+SFT-105M & $+0.6342$ & $+3.2987$ & $+12.0700$ & 15.29 / 26.13 & 14.52 / 28.66 & 11.03 / 39.36 & 5.68 / 84.42 & 4.06 / 104.33 \\
+SFT-500M & $+0.3693$ & $+3.2892$ & $+26.4408$ & 15.75 / 14.22 & 15.47 / 14.13 & 12.36 / 16.96 & 4.92 / 38.60 & 4.02 / 49.85 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Causal Necessity of Per-Token Routing and Compute Elasticity.}
+Table~\ref{tab:causality_dial} shows that per-token operator schedules remain causally essential at 135M scale. Permuting learned schedules across tokens while preserving global operator counts degrades NLL by $+0.3693$ to $+0.6342$ nats across all four checkpoints; disabling $\mathsf{L}$ adds $+3.2892$ to $+7.6064$ nats, and converting $\mathsf{R}$ to early halting adds $+11.1842$ to $+26.4408$ nats. (Because the 4-bank KV path remained active under the tick-mask flag in the multi-domain audit harness, we verified $\mathsf{G}$ ablation directly by substituting $\mathsf{G}\to\mathsf{L}$ on the 105M checkpoints, observing $+0.9164$ nats on Base-105M, $+1.4361$ nats on SFT-105M, and $+1.3864$ nats on passkey 73914 target tokens from $1.2764$ to $2.6628$.) Sweeping compute price $p$ from $0$ to $0.10$ at $K=16$ compresses executed ops/token on SFT-500M from $15.75$ down to $4.02$, while mild pricing ($p=0.006$, $15.47$ ops) slightly improves PPL from $14.22$ to $14.13$.
+
+\subsection{Native Hardware Serving on Apple M4 and RTX~4000}
+\label{sec:exp_hardware}
+
+\begin{table}[t]
+\centering
+\caption{Native end-to-end decode throughput on Apple M4 Mac mini (MLX Metal INT4, $97.3\,\text{MB}$ total footprint) and NVIDIA Quadro RTX~4000 (CUDA-Graph BF16 and Triton W4A16 INT4, SFT-105M quality verification).}
+\label{tab:hardware_serving}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Hardware \& Execution Mode & Weight Footprint & $K=16$ ($p=0.0$) & $K=16$ ($p=0.05$ Dial) & $K=12+\text{LoopCD}$ & $K=8+\text{LoopCD}$ \\
+\midrule
+\textbf{Apple M4 (MLX INT4, Single-Op)} & \textbf{97.3 MB} (61.05 MB VM) & \textbf{104.3 tok/s} (9.6 ms) & \textbf{160.1 tok/s (+53.5\%)} & \textbf{133.9 tok/s} & \textbf{187.2 tok/s} (5.3 ms) \\
+Apple M4 (MLX INT4, Zero-Sync Masked) & 97.3 MB (61.05 MB VM) & 99.1 tok/s & 99.4 tok/s (0\% gain) & 128.7 tok/s & 179.7 tok/s \\
+\midrule
+NVIDIA RTX~4000 (CUDA-Graph BF16) & 271.2 MiB VRAM & 68.3 tok/s (14.65 ms) & 68.3 tok/s & 90.0 tok/s (11.11 ms) & 130.4 tok/s (7.67 ms) \\
+NVIDIA RTX~4000 (CUDA-Graph Triton INT4) & 158.4 MiB (55.25 MB VM) & 59.8 tok/s (16.71 ms) & 59.8 tok/s & 77.8 tok/s (12.85 ms) & 113.5 tok/s (8.81 ms) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Masked Dispatch Overhead vs.\ True Single-Operator Apple M4 Execution.}
+On Apple M4 via MLX~\citep{hannun2023mlx}, \textsc{Counterpoint-135M-Max} quantizes to $97.29\,\text{MB}$ total ($61.05\,\text{MB}$ VM weights plus $36.24\,\text{MB}$ embeddings) and loads in $0.06\,\text{s}$ warm ($0.186\,\text{s}$ in the full 96-token trace). Our initial branchless zero-sync masked MLX implementation revealed a critical systems bottleneck: setting $p=0.05$ yielded essentially zero speedup (from $99.1$ to $99.4\,\text{tok/s}$, Table~\ref{tab:hardware_serving}) because masked graphs still materialize the $10{,}240$-wide $\mathsf{R}$ FFN on skipped ticks. Switching to \emph{true single-operator dispatch}, which executes only the selected operator per tick and breaks immediately upon $\mathsf{C}$, turns $p=0.05$ into a real $+53.5\%$ wall-clock speedup (from $104.3$ to $160.1\,\text{tok/s}$ at $K=16$, Figure~\ref{fig:m4}b), reaching $133.9\,\text{tok/s}$ at $K=12+\text{LoopCD}$ and $187.2\,\text{tok/s}$ ($5.3\,\text{ms/tok}$) at $K=8+\text{LoopCD}$.
+
+In the logged 96-token prime-checking trace ($96.29\,\text{tok/s}$, $10.39\,\text{ms/tok}$, Figure~\ref{fig:m4}a), the 12 early-halting tokens average $5.39\,\text{ms}$ ($4.43$--$6.72\,\text{ms}$) versus $10.58\,\text{ms}$ for the 84 full-depth tokens. Across the 12-token code-body slice, syntax tokens such as \texttt{):}, \texttt{\textbackslash n}, \texttt{")}, and \texttt{:} halt in $5$--$6$ ticks at $4.43$--$5.23\,\text{ms}$ (mean $4.98\,\text{ms}$), running $2.15\times$ faster than semantic tokens such as \texttt{isinstance}, \texttt{TypeError}, \texttt{return}, and \texttt{range} ($9.80$--$12.59\,\text{ms}$, mean $10.69\,\text{ms}$).
+
+\paragraph{NVIDIA RTX~4000 CUDA-Graph and Triton W4A16.}
+In our CUDA-Graph decode runner on Quadro RTX~4000, BF16 runs at $68.3\,\text{tok/s}$ at $K=16$ ($67.8\,\text{tok/s}$ with \textsc{LoopCD}), $90.0\,\text{tok/s}$ at $K=12+\text{LoopCD}$, and $130.4\,\text{tok/s}$ at $K=8+\text{LoopCD}$ in $271.2\,\text{MiB}$ allocated VRAM. Vertical-packed Triton~\citep{tillet2019triton} W4A16 quantization (group size $64$) compresses the 29 VM linear layers by $3.76\times$ (from $207.98$ to $55.25\,\text{MB}$; $158.4\,\text{MiB}$ total VRAM) and runs at $59.8\,\text{tok/s}$ ($K=16$), $77.8\,\text{tok/s}$ ($K=12+\text{LoopCD}$), and $113.5\,\text{tok/s}$ ($K=8+\text{LoopCD}$). At $B=1$, the $208\,\text{MB}$ BF16 VM weights already fit near cache limits, so Triton's per-GEMV dequantization trades a $12.4\%$ kernel overhead for $3.76\times$ smaller weights.
+
+\subsection{Training-Free LoopCD and Zero-Shot Self-Speculation}
+\label{sec:exp_loopcd_spec}
+
+\begin{table}[t]
+\centering
+\caption{Training-free \textsc{LoopCD} quantization and depth recovery on SFT-105M (left), and zero-shot ODE self-speculative decoding on SFT-105M using the trajectory-emitting GDN rollback kernel (right).}
+\label{tab:loopcd_spec}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{minipage}[t]{0.49\linewidth}
+\centering
+\textbf{(a) \textsc{LoopCD} Quantization \& Depth Recovery (SFT-105M)}\\[0.35em]
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Precision & Configuration & 5-Dom.\ PPL ($\downarrow$) & Top-1 Acc ($\uparrow$) \\
+\midrule
+BF16 & Stock $K=16$ & 26.13 & 48.62\% \\
+BF16 & Stock $K=12$ & 27.84 & 46.41\% \\
+BF16 & $K=12 + \text{LoopCD}$ (adaptive, $b=6$) & 26.51 & \textbf{48.99\%} \\
+BF16 & $K=16 + \text{LoopCD}$ (adaptive, $b=8$) & \textbf{25.09} & \textbf{50.32\%} \\
+\midrule
+INT4 (Triton) & Stock $K=16$ (55.25 MB VM) & 26.09 & 47.68\% \\
+INT4 (Triton) & $K=16 + \text{LoopCD}$ ($\omega=0.35$) & \textbf{25.24} & \textbf{49.62\%} \\
+INT4 (g64) & $K=16 + \text{LoopCD}$ (post-norm, $b=8$) & \textbf{25.11} & \textbf{50.44\%} \\
+\midrule
+INT3 (g64) & Stock $K=32$ vs.\ $+\text{LoopCD}$ & 36.27 / \textbf{34.62} & 43.88 / \textbf{45.10\%} \\
+\bottomrule
+\end{tabular}%
+}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.49\linewidth}
+\centering
+\textbf{(b) Zero-Shot ODE Self-Speculation (SFT-105M)}\\[0.35em]
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Draft / Target ($W$) & Tok/Step & Accept & Speed (tok/s) & vs.\ $K=16$ \\
+\midrule
+$K=4$ / $16$ ($W=3$, no LCD) & 1.96 & 32.8\% & \textbf{11.94} & \textbf{1.28$\times$} \\
+$K=4$ / $16$ ($W=3$, dLCD $0.35$) & 1.93 & 31.8\% & 11.82 & 1.27$\times$ \\
+$K=6$ / $16$ ($W=4$, no LCD) & 2.70 & 43.8\% & 11.61 & 1.25$\times$ \\
+$K=6$ / $16$ ($W=4$, dLCD $0.35$) & 2.39 & 36.1\% & 10.39 & 1.12$\times$ \\
+$K=8$ / $16$ ($W=6$, dLCD $0.35$) & \textbf{3.99} & \textbf{51.6\%} & 11.29 & 1.22$\times$ \\
+$K=6$ / $12$ ($W=5$, both LCD) & 2.67 & 35.3\% & 11.62 & 1.25$\times$ \\
+$K=4$ / $12$ ($W=4$, both LCD) & 1.90 & 23.3\% & 11.84 & 1.27$\times$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{minipage}
+\end{table}
+
+\paragraph{Contrastive Depth Recovery and Self-Speculation.}
+Contrary to typical post-training quantization tradeoffs, contrasting the ODE midpoint $b=K/2$ against $s=1.0$ via training-free \textsc{LoopCD}~\citep{liu2026loopcd} recovers more than the entire INT4 quantization loss (Table~\ref{tab:loopcd_spec}a, Figure~\ref{fig:scaling}b). Real $55.25\,\text{MB}$ Triton-packed INT4 weights with \textsc{LoopCD} ($\omega=0.35$) achieve $25.24$ PPL and $49.62\%$ top-1 accuracy ($25.11$ PPL / $50.44\%$ accuracy under groupwise INT4), outperforming unquantized stock BF16 ($26.13$ PPL / $48.62\%$ accuracy). At $25\%$ fewer ticks, $K=12+\text{LoopCD}$ (adaptive logit gating) beats stock $K=16$ accuracy on SFT-105M ($48.99\%$ at $\omega=0.35$, peaking at $49.61\%$ at $\omega=0.50$) and beats stock $K=16$ on both PPL and accuracy on Base-105M ($29.99$ PPL and $43.34\%$ vs.\ $30.78$ and $42.13\%$). Even under INT3 ($K=32$), \textsc{LoopCD} lowers PPL from $36.27$ to $34.62$ on SFT-105M and from $39.49$ to $37.07$ on Base-105M.
+
+Using Counterpoint itself at shallow tick depth $K_{\text{draft}} \in \{4,6,8\}$ to draft $W$ tokens and verifying in one parallel pass at $K_{\text{target}} \in \{12,16\}$ via our trajectory-emitting Triton GDN rollback kernel (Table~\ref{tab:loopcd_spec}b) yields up to $3.99\,\text{tok/step}$ ($51.6\%$ acceptance at $K_{\text{draft}}=8, K_{\text{target}}=16$ with draft \textsc{LoopCD}) and a $1.28\times$ wall-clock speedup ($11.94\,\text{tok/s}$ eager, $K_{\text{draft}}=4, W=3$) with zero extra parameters. Across the 4 evaluation prompts (64 tokens each), exact greedy sequence match is $3/4$ with $91.78\%$ token overlap due to BF16 tie-breaking in parallel versus sequential attention on one prompt.
+
+\subsection{Two-Million-Token Context with Bounding-Box Sparse Retrieval}
+\label{sec:exp_2m}
+
+\begin{table}[t]
+\centering
+\caption{KV cache comparison against standard open Transformer architectures (top) and live 8\,GB Quadro RTX~4000 AABB sparse $\mathsf{G}$ needle-retrieval benchmark up to $2{,}097{,}152$ tokens (bottom).}
+\label{tab:kv_2m}
+\small
+\setlength{\tabcolsep}{4.2pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}lrrrrrc@{}}
+\toprule
+\multicolumn{7}{c}{\textbf{(a) BF16/FP16 KV Cache Footprint vs.\ Standard Open Transformers}} \\
+\midrule
+Model & Params & KV Bytes / tok & vs.\ CP & 32K KV & 256K KV & 2M-Token KV (Fits 8 GB?) \\
+\midrule
+\textbf{Counterpoint-135M-Max (4-Bank + AABB)} & 134.1M & \textbf{1,024 B} (1,040 B w/ tree) & \textbf{1.0$\times$} & \textbf{32.0 MiB} & \textbf{256.0 MiB} & \textbf{2.03 GiB (Yes)} \\
+Qwen2.5-0.5B (24L GQA, 14Q/2KV) & 494.0M & 12,288 B & $12.0\times$ & 384.0 MiB & 3,072.0 MiB & 24.0 GiB (OOM) \\
+SmolLM2-135M~\citep{allal2025smollm2} (30L GQA, 9Q/3KV) & 134.5M & 23,040 B & $22.5\times$ & 720.0 MiB & 5,760.0 MiB & 45.0 GiB (OOM) \\
+Llama-3.2-1B (16L GQA, 32Q/8KV) & 1,235.8M & 32,768 B & $32.0\times$ & 1,024.0 MiB & 8,192.0 MiB & 64.0 GiB (OOM) \\
+GPT-2 Small (12L MHA, 12KV) & 124.4M & 36,864 B & $36.0\times$ & 1,152.0 MiB & 9,216.0 MiB & 72.0 GiB (OOM) \\
+\midrule
+\multicolumn{7}{c}{\textbf{(b) Live 8\,GB RTX~4000 Sparse $\mathsf{G}$ Retrieval Latency and Needle Recall}} \\
+\midrule
+Context Length $N$ & 4-Bank + Tree VRAM & Index Overhead & Attended Toks & Needle Recall & Sparse ms/tick & Dense ms/tick (Speedup) \\
+\midrule
+2,048 (2K) & 2.03 MiB & 1.56\% & 2,050 & 2/2 (100\%) & 0.410 ms & 0.264 ms ($0.6\times$) \\
+32,768 (32K) & 32.51 MiB & 1.59\% & 1,538 & \textbf{3/3 (100\%)} & \textbf{0.587 ms} & 3.424 ms ($5.8\times$) \\
+262,144 (256K) & 260.06 MiB & 1.59\% & 1,538 & \textbf{3/3 (100\%)} & \textbf{0.868 ms} & 19.467 ms ($22.4\times$) \\
+1,048,576 (1M) & 1,040.25 MiB & 1.59\% & 1,538 & \textbf{3/3 (100\%)} & \textbf{0.851 ms} & \textbf{OOM} \\
+\textbf{2,097,152 (2M)} & \textbf{2,080.51 MiB (2.03 GiB)} & \textbf{1.59\%} & \textbf{1,538} & \textbf{3/3 (100\%)} & \textbf{0.864 ms} & \textbf{OOM} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Table~\ref{tab:kv_2m} and Figure~\ref{fig:kv2m} evaluate Counterpoint's 4-bank persistent MQA cache paired with our 3-level pre-RoPE Axis-Aligned Bounding-Box (AABB) sparse $\mathsf{G}$ router. Storing KV entries in 4 persistent banks independent of $K$ fixes raw KV memory at $1{,}024\,\text{B/tok}$ ($36.0\times$ smaller than GPT-2 Small and $22.5\times$ smaller than parameter-matched SmolLM2-135M). Standard mean-pooled block centroids dilute a sharp needle's signal-to-noise ratio by $8\times$ when averaged across $64\times 64 = 4{,}096$ tokens at Level 2 (collapsing recall to $0\text{--}33\%$ at $1\text{M}\text{--}2\text{M}$ tokens). Replacing centroids with exact $(k_{\min}, k_{\max})$ bounding boxes adds only $1.59\%$ index overhead ($1{,}040.25\,\text{B/tok}$ total), fitting $2{,}097{,}152$ tokens in $2{,}080.51\,\text{MiB}$ ($2.03\,\text{GiB}$, or $2.18\,\text{GB}$ decimal) on a single $8\,\text{GB}$ Quadro RTX~4000. Across $32\text{K}$, $256\text{K}$, $1\text{M}$, and $2\text{M}$ contexts with three planted needles at $10\%$, $50\%$, and $85\%$ depth (outside the 512-token local window), sparse routing achieves $100\%$ ($3/3$) recall while keeping decode latency flat at $0.587$--$0.864\,\text{ms/tick}$ ($1{,}538$ attended tokens). Dense MQA slows to $19.467\,\text{ms/tick}$ at $256\text{K}$ ($22.4\times$ slower) and runs out of memory at $1\text{M}$ and $2\text{M}$ tokens.
+
+\subsection{Non-Destructive Dynamic Loop Grafting}
+\label{sec:exp_adapter}
+
+Finally, we evaluate grafting Counterpoint's per-token halting onto a frozen 6-layer Transformer ($d=192$, 2 Prelude, 2 Core, 2 Coda blocks) using our zero-init Dynamic Loop Adapter~\citep{titus2026loop}. The frozen base model is trained exclusively on easy 1-step modular shift tokens ($(x+3) \bmod 32$, $50\%$ of each sequence) and evaluated on a $50/50$ mix with unseen hard quadratic-permutation tokens ($((x^2+7x+5) \bmod 32)+32$). At $T=1$, the frozen base achieves $100.0\%$ on easy tokens and $0.0\%$ on hard tokens ($49.29\%$ overall). Attaching the adapter satisfies four invariants: (1) \textbf{Identity initialization}: $T=1$ matches the frozen model bit-for-bit ($0.00$ maximum logit discrepancy); (2) \textbf{Non-destructive uplift}: across $p \in [0.0, 1.00]$, overall accuracy rises from $49.3\%$ to $100.0\%$ ($100.0\%$ easy, $100.0\%$ hard) with all base weights frozen; (3) \textbf{Difficulty-conditioned halting}: the learned scheduler allocates exactly $1.00$ pass to easy tokens and $2.00$ passes to hard tokens ($1.507$ mean passes, maintaining $99.98\%$ overall / $99.95\%$ hard accuracy even at $p=2.00$); and (4) \textbf{Causal exit necessity}: randomly permuting exit decisions across tokens at the identical $1.507$-pass budget drops accuracy by $-25.71$ percentage points to $74.29\%$ ($74.29\%$--$76.44\%$ across the $p \in [0, 2.0]$ sweep).
+
+\subsection{Cross-Domain Physics Transfer: Springs, Range Splitting, and Many-Body Residuals}
+\label{sec:exp_penne}
+
+\begin{table}[t]
+\centering
+\caption{Cross-domain transfer of PENNe physical mechanisms~\citep{dick2026penne} into \textsc{Counterpoint} on NVIDIA RTX~4000: four verified empirical gains and one instructive negative result on fixed-point mixing.}
+\label{tab:penne_transfer}
+\small
+\setlength{\tabcolsep}{4.2pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+Transferred Mechanism & Baseline Control & PENNe-Adapted Result & Key Trade-Off / Diagnostic \\
+\midrule
+Many-body residual loss & LoRA + CE ($K=16$): $11.21$ PPL & \textbf{$11.00$ Mean PPL} (passkey $4.43$ vs.\ $4.84$) & Top $20\%$ tokens hold $80.0\%$ deep gain; web $61.28$ vs.\ $60.13$ \\
+Range-split global keys & Full $\mathsf{G}$ ($W=512, B=16$) & \textbf{$14.16$ PPL} ($-40.4\%$ key work, $d \le 64$) & At $2\text{M}$ ($B=2$): $7.9\times$ fewer tokens, cosine $0.432$ to $0.806$ \\
+Origin restoring spring & Untethered ($K=16$): $14.22$ PPL & \textbf{$13.99$ PPL} ($k_s=0.03$, $55.3\%$ acc.) & $k_s=0.01$ beats baseline $K=16\text{--}64$; Base $K=48$: $20.87$ to $19.81$ \\
+Diagonal implicit adjoint & Full BPTT / Phantom-$m_4$ & \textbf{$1{,}138\,\text{MiB}$ flat} ($K=8\text{--}64$, $4.6\times$ below BPTT) & $K=24$ PPL $3{,}922$ vs.\ $4{,}040$ ($m_4$); BPTT $2{,}704$ at $1{,}388\,\text{MiB}$ \\
+Anderson ODE mixing (neg.) & Euler ($K=16$): $14.22$ PPL & $41.15$ global / $23.65$ intra-core PPL & Program heterogeneity breaks mixing; $\epsilon=0.05$ halt: $14.20$ PPL \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+We next evaluate five mechanisms adapted from the PENNe molecular-potential architecture~\citep{dick2026penne} on an 8\,GB Quadro RTX~4000, yielding four verified improvements and one informative negative result (summarized in Table~\ref{tab:penne_transfer}).
+
+\paragraph{Many-Body Residual Supervision.}
+Across the 5-domain evaluation suite on SFT-500M, perplexity gains between ticks $K=8$ and $K=16$ are strongly heavy-tailed: the top $20\%$ of tokens capture $80.0\%$ ($80.04\%$) of all positive deep-tick NLL reduction (enriched $1.53\times$ on long-context passkey retrieval), whereas $41.4\%$ ($41.44\%$) of Python tokens are already solved by $K=4$. Inspired by PENNe's many-body expansion decomposition~\citep{dick2026penne}, we supervise Base-500M with a residual-weighted and tail-hinge objective over a 120-step rank-16 LoRA and scheduler fine-tune ($1.42\,\text{GiB}$ peak VRAM). Relative to a matched standard cross-entropy fine-tune, many-body residual supervision lowers 5-domain mean PPL across every evaluated depth: $11.21$ versus $11.70$ at $K=12$, $11.00$ versus $11.21$ at $K=16$, and $10.97$ versus $11.13$ at $K=20$, while improving $K=16$ passkey PPL ($4.43$ versus $4.84$) and Python PPL ($1.97$ versus $2.01$). Mirroring the monomer-versus-interaction trade-off in molecular potentials, this specialization introduces a modest increase on broad held-out web text ($61.28$ versus $60.13$ PPL at $K=16$).
+
+\paragraph{Range-Split Global Attention.}
+Across active $\mathsf{G}$ ticks on SFT-500M, local keys within distance $d \le 64$ receive $52.5\%$ of total global attention mass. Freezing short-range key projections per persistent KV bank ($d \le 64$) eliminates $40.4\%$ ($40.38\%$) of short-range recomputation while slightly improving zero-shot 5-domain perplexity ($14.22$ to $14.16$, retrieval $5.95$ to $5.85$); freezing only once per token across all banks degrades perplexity to $15.55$--$20.26$, confirming that per-bank specialization is essential. At $2{,}097{,}152$ tokens in the sparse AABB benchmark, narrowing the local range-split window from $512$ ($B=16$ far-field blocks) to $64$ tokens with $B=2$ blocks reduces attended tokens by $7.9\times$ ($1{,}538$ down to $194$), preserves $3/3$ ($100\%$) needle recall, and raises needle value cosine similarity from $0.432$ to $0.806$.
+
+\paragraph{Origin Restoring Spring and Extreme Depth ($K=64$).}
+Stock SFT-500M remains coherent at $4\times$ training depth ($K=64$, $16.12$ PPL, $52.3\%$ top-1 accuracy), with relative state displacement contracting monotonically from $49.59$ ($K=16$) to $42.78$ ($K=64$). Adding a zero-shot harmonic restoring spring toward $h_0$~\citep{dick2026penne} at stiffness $k_s=0.03$ lowers SFT-500M perplexity at $K=16$ to $13.99$ ($55.3\%$ accuracy), while $k_s=0.01$ strictly outperforms the untethered baseline at every depth from $K=16$ ($14.09$ versus $14.22$) through $K=64$ ($16.09$ versus $16.12$). On Base-500M, $k_s=0.05$ reduces extreme-depth drift at $K=48$ from $20.87$ to $19.81$ PPL ($49.3\%$ versus $48.3\%$ accuracy).
+
+\paragraph{Diagonal-Curvature Implicit Adjoint.}
+On \textsc{Counterpoint-29M} (batch size $4$, length $256$), a diagonal-curvature implicit adjoint keeps training peak VRAM constant at $1{,}138\,\text{MiB}$ across $K \in \{8, 16, 32, 64\}$, whereas full BPTT scales linearly ($1{,}978\,\text{MiB}$ at $K=8$, $3{,}070\,\text{MiB}$ at $K=16$, $5{,}258\,\text{MiB}$ at $K=32$, $4.62\times$ higher) and runs out of memory at $K=64$. In 150-step $K=24$ training on a $14.8\text{M}$-parameter model, the diagonal-curvature adjoint achieves $3{,}922$ validation PPL ($8.2744$ NLL, $568\,\text{MiB}$ VRAM), outperforming both 2-step ($4{,}777$ PPL, $569\,\text{MiB}$) and 4-step ($4{,}040$ PPL, $638\,\text{MiB}$) Jacobian-free phantom baselines, while full BPTT retains higher per-step efficiency ($2{,}704$ PPL, $7.9025$ NLL, $1{,}388\,\text{MiB}$) for scratch pretraining.
+
+\paragraph{Negative Result on Anderson Acceleration.}
+Global Anderson fixed-point mixing~\citep{dick2026penne} ($m=2, \beta=1.0$) degrades SFT-500M perplexity across $K \in \{8, 12, 16\}$ from $16.23$, $15.19$, and $14.22$ under standard Euler stepping to $39.79$, $41.27$, and $41.15$. Resetting the Anderson history at core boundaries roughly halves the loss ($22.76$, $22.08$, and $24.59$ PPL, or $23.65$ at $\beta=0.8$) yet still lags Euler stepping. This negative result confirms that \textsc{Counterpoint} executes heterogeneous, state-dependent operator programs ($\mathsf{R}, \mathsf{L}, \mathsf{G}$) rather than a smooth autonomous contraction map; simple residual-norm halting ($\epsilon=0.05$, minimum 6 ticks) instead trims $1.9\%$ of ticks at $14.20$ PPL.
+
+Having evaluated each architectural and systems hypothesis empirically, we turn in Section~\ref{sec:discussion} to the boundaries of the current evidence and what those limits imply for larger-scale training and adapter transfer.
